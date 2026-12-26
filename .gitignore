@@ -1,0 +1,52 @@
+# Secrets and account state
+accounts.txt
+accounts.txt.bak
+.accounts/
+config.ini
+data/
+vault.json
+vault.enc.json
+*.key
+queue.json
+history.db
+history.db-shm
+history.db-wal
+*.db
+*.db-shm
+*.db-wal
+__state__/
+
+# Downloaded media and runtime logs
+downloads/
+KhDiamond_Library/
+output/
+*.log
+
+# Python / Node / test / build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+*.egg-info/
+.venv/
+*.bak
+
+# Local scratch / OS files
+.DS_Store
+brainstorm_and_plan.pdf
+
+# Generic secrets / captures
+.env
+.env.*
+*.session
+*.session-journal
+*.sqlite
+*.sqlite3
+captures/

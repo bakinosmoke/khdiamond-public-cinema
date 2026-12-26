@@ -1,0 +1,20 @@
+[general]
+output_dir = KhDiamond_Library
+quality = 720
+accounts_file = accounts.txt
+
+[network]
+parallel_segments = 16
+retry_attempts = 4
+timeout_seconds = 60
+
+[behaviour]
+skip_existing = yes
+use_ffmpeg_concat = yes
+keep_ts_after_merge = no
+
+[ffmpeg]
+enabled = yes
+
+[accounts]
+primary = your-email@example.com

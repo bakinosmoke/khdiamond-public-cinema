@@ -1,0 +1,402 @@
+"""DownloadWorker — executes persistent SQLite download jobs through the real transfer engine.
+
+This is the missing link between the persisted :class:`DownloadQueueService`
+state machine and the preserved 0.2.0 transfer primitives
+(:func:`khdiamon.network.resolve_episode` and :func:`khdiamon.download.download_episode`).
+
+It is a thin orchestrator, not a second downloader:
+
+    QUEUED job
+        -> resolve player/embed/HLS playlist (authenticated, reusable session)
+        -> bounded segment download + SHA-256 verified resume + concat
+        -> verify non-empty file + register SHA-256 in SQLite (mark_completed)
+        or classify the failure (auth/entitlement/unsupported/transient) and
+        transition the job without retrying auth/entitlement errors endlessly.
+
+No secrets are logged; error strings are scrubbed by the repositories.
+"""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from khdiamon.core.models import (
+    Account,
+    AccountStatus,
+    ErrorClass,
+    JobStatus,
+    utc_now,
+)
+from khdiamon.download import (
+    DownloadCancelled,
+    IncompleteDownloadError,
+    download_episode,
+)
+from khdiamon.network import (
+    BASE_URL,
+    UA,
+    AuthenticationError,
+    EntitlementDeniedError,
+    UnsupportedPlaylistError,
+    resolve_episode,
+)
+
+logger = logging.getLogger("khdiamon.core.downloader.worker")
+
+
+@dataclass
+class WorkerConfig:
+    """Transfer tunables for the download worker."""
+
+    parallel: int = 8
+    retries: int = 4
+    timeout: int = 60
+    use_ffmpeg_concat: bool = True
+    keep_segments: bool = False
+    min_free_mb: int = 100
+    concurrency: int = 1
+
+
+class DownloadWorker:
+    """Processes QUEUED download jobs sequentially (or with bounded concurrency)."""
+
+    def __init__(
+        self,
+        queue,
+        account_repo,
+        media_repo,
+        library,
+        session_pool,
+        *,
+        config: WorkerConfig | None = None,
+        cancel_event: threading.Event | None = None,
+    ):
+        self.queue = queue
+        self.account_repo = account_repo
+        self.media_repo = media_repo
+        self.library = library
+        self.session_pool = session_pool
+        self.config = config or WorkerConfig()
+        self._cancel_event = cancel_event or threading.Event()
+        self._running = False
+        self._active_job_id: str | None = None
+        self._lock = threading.RLock()
+        self._claim_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    # ---- lifecycle --------------------------------------------------------
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    @property
+    def active_job_id(self) -> str | None:
+        with self._lock:
+            return self._active_job_id
+
+    def request_stop(self) -> None:
+        self._cancel_event.set()
+
+    def start(self, *, once: bool = False) -> bool:
+        """Start a background run; returns False if a run is already active."""
+        with self._lock:
+            if self._running:
+                return False
+            self._running = True
+            self._cancel_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_thread, args=(once,), daemon=True, name="khd-download-worker"
+        )
+        self._thread.start()
+        return True
+
+    def _run_thread(self, once: bool) -> None:
+        try:
+            self.run(once=once)
+        except Exception:
+            logger.exception("download worker run failed")
+        finally:
+            with self._lock:
+                self._running = False
+                self._active_job_id = None
+
+    # ---- promotion & claim ------------------------------------------------
+    def _promote_due_retries(self) -> int:
+        due = self.queue.job_repo.list_jobs(statuses=[JobStatus.RETRY_WAIT])
+        now = utc_now()
+        promoted = 0
+        for job in due:
+            if job.next_retry_at and job.next_retry_at <= now:
+                self.queue.job_repo.update(
+                    job.id, status=JobStatus.QUEUED, next_retry_at=None
+                )
+                promoted += 1
+        return promoted
+
+    def _next_queued_job(self):
+        jobs = self.queue.job_repo.list_jobs(statuses=[JobStatus.QUEUED], limit=50)
+        jobs.sort(key=lambda j: (-(j.priority or 0), j.created_at))
+        return jobs[0] if jobs else None
+
+    # ---- run loop ---------------------------------------------------------
+    def run(self, *, once: bool = False) -> int:
+        """Process queued jobs. Returns the number of jobs attempted this run."""
+        processed = 0
+        while not self._cancel_event.is_set():
+            self._promote_due_retries()
+            job = None
+            with self._claim_lock:
+                job = self._next_queued_job()
+                if job is not None:
+                    # Optimistically claim by transitioning to DOWNLOADING via
+                    # start_attempt; a second worker can't pick it again.
+                    try:
+                        self.queue.start_attempt(job.id)
+                    except KeyError:
+                        job = None
+            if job is None:
+                break
+            with self._lock:
+                self._active_job_id = job.id
+            try:
+                self._process_job(job.id)
+                processed += 1
+            finally:
+                with self._lock:
+                    self._active_job_id = None
+            if once:
+                break
+        return processed
+
+    # ---- single job -------------------------------------------------------
+    def _process_job(self, job_id: str) -> None:
+        job = self.queue.job_repo.get(job_id)
+        if job is None:
+            return
+        account_id = job.assigned_account_id
+        if not account_id:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.ENTITLEMENT_DENIED,
+                message="no authorized account was assigned to this job",
+            )
+            return
+
+        account = self.account_repo.get(account_id)
+        if account is None:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.ENTITLEMENT_DENIED,
+                message="assigned account no longer exists",
+            )
+            return
+
+        # Re-check account health and re-select eligibility conservatively.
+        if not account.enabled or not account.authorized:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.ENTITLEMENT_DENIED,
+                message="assigned account is disabled or not authorized",
+                account_id=account_id,
+            )
+            return
+
+        try:
+            session = self.session_pool.get_session(account, account_id=account_id)
+            episode = self._resolve(job, session)
+            if episode is None:
+                raise _ResolveError("could not resolve a playable source")
+            dest = self._target_path(job)
+            self._ensure_disk_space(dest.parent)
+            self._download(job, episode, dest, account)
+            self.queue.mark_completed(
+                job_id,
+                file_path=dest,
+                resolved_quality=episode.get("quality"),
+            )
+            self.account_repo.record_auth_result(account_id, status=AccountStatus.VALID)
+        except AuthenticationError as exc:
+            self.session_pool.invalidate(account_id)
+            self.account_repo.record_auth_result(
+                account_id, status=AccountStatus.NEEDS_REAUTH, error=str(exc)
+            )
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.SESSION_EXPIRED,
+                message=str(exc),
+                account_id=account_id,
+            )
+        except EntitlementDeniedError as exc:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.ENTITLEMENT_DENIED,
+                message=str(exc),
+                account_id=account_id,
+            )
+        except UnsupportedPlaylistError as exc:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.UNSUPPORTED_MEDIA,
+                message=str(exc),
+                account_id=account_id,
+            )
+        except _DiskSpaceError as exc:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.DISK_SPACE,
+                message=str(exc),
+                account_id=account_id,
+            )
+        except DownloadCancelled as exc:
+            current = self.queue.job_repo.get(job_id)
+            if current is not None and current.status == JobStatus.PAUSED:
+                self.queue.job_repo.finish_latest_attempt(
+                    job_id, outcome="cancelled", error_message="paused by user"
+                )
+            else:
+                self.queue.record_failure(
+                    job_id,
+                    error_class=ErrorClass.CANCELLED,
+                    message=str(exc) or "cancelled",
+                    account_id=account_id,
+                )
+        except IncompleteDownloadError as exc:
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.NETWORK,
+                message=str(exc),
+                account_id=account_id,
+            )
+        except _ResolveError as exc:
+            # Conservative classification: a resolver that returns no playable
+            # source is treated as a transient invalid response (bounded retry).
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.INVALID_RESPONSE,
+                message=str(exc),
+                account_id=account_id,
+            )
+        except Exception as exc:  # noqa: BLE001 — classify unknown as transient NETWORK
+            logger.warning("job %s failed unexpectedly: %s", job_id[:8], type(exc).__name__)
+            self.queue.record_failure(
+                job_id,
+                error_class=ErrorClass.NETWORK,
+                message=str(exc),
+                account_id=account_id,
+            )
+
+    def _resolve(self, job, session):
+        return resolve_episode(
+            session,
+            job.source_url,
+            quality=job.requested_quality,
+            timeout=self.config.timeout,
+            strict=True,
+        )
+
+    def _target_path(self, job) -> Path:
+        if job.target_path:
+            return Path(job.target_path)
+        media = self.media_repo.get_media_item(job.media_item_id)
+        episode = (
+            self.media_repo.get_episode(job.episode_id) if job.episode_id else None
+        )
+        if media is None:
+            raise _ResolveError("media record missing for job")
+        return self.library.target_path_for(media, episode)
+
+    def _ensure_disk_space(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        required = self.config.min_free_mb * 1024 * 1024
+        if required <= 0:
+            return
+        try:
+            free = shutil.disk_usage(directory).free
+        except OSError as exc:
+            raise _DiskSpaceError(f"cannot measure free space: {exc}") from exc
+        if free < required:
+            raise _DiskSpaceError(
+                f"only {free // (1024 * 1024)} MB free; {self.config.min_free_mb} MB reserve required"
+            )
+
+    def _download(self, job, episode, dest: Path, account: Account) -> None:
+        headers = {
+            "Referer": episode.get("embed_referer") or BASE_URL + "/",
+            "Origin": BASE_URL,
+            "User-Agent": UA,
+        }
+        token = episode.get("stream_token")
+        if token:
+            headers["X-Stream-Token"] = str(token)
+
+        def on_seg(done: int, total: int) -> None:
+            percent = (done / total * 100.0) if total else 0.0
+            try:
+                self.queue.job_repo.update(
+                    job.id,
+                    segments_done=done,
+                    segments_total=total,
+                    progress_percent=round(percent, 1),
+                )
+            except Exception:  # noqa: BLE001 — progress is not critical path
+                pass
+
+        # A stable, unique, non-secret per-account key for the resume-state
+        # directory. The account id is opaque and unique, unlike masked emails
+        # which can collide for short local parts.
+        account_email = account.id
+        job_cancel = _JobCancelEvent(self._cancel_event, self.queue.job_repo, job.id)
+        try:
+            download_episode(
+                episode,
+                dest,
+                account_email,
+                headers=headers,
+                parallel=self.config.parallel,
+                retries=self.config.retries,
+                timeout=self.config.timeout,
+                on_seg=on_seg,
+                cancel_event=job_cancel,
+                use_ffmpeg_concat=self.config.use_ffmpeg_concat,
+                keep_segments=self.config.keep_segments,
+            )
+        except OSError as exc:
+            if getattr(exc, "errno", None) == 28:  # ENOSPC
+                raise _DiskSpaceError(str(exc)) from exc
+            raise
+
+
+class _JobCancelEvent:
+    """Cancel-event adapter that reacts to worker stop OR DB pause/cancel for a job."""
+
+    def __init__(self, worker_event: threading.Event, job_repo, job_id: str):
+        self._worker_event = worker_event
+        self._job_repo = job_repo
+        self._job_id = job_id
+
+    def is_set(self) -> bool:
+        if self._worker_event.is_set():
+            return True
+        try:
+            current = self._job_repo.get(self._job_id)
+            if current is not None and current.status in (
+                JobStatus.PAUSED,
+                JobStatus.CANCELLED,
+            ):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+class _ResolveError(RuntimeError):
+    """Resolution returned no playable source."""
+
+
+class _DiskSpaceError(RuntimeError):
+    """The destination filesystem lacks the required free space."""
