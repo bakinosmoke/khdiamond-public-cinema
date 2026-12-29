@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from khdiamon.core.models import (
     AccessState,
+    Artwork,
     ContentType,
     MediaItem,
     MediaState,
@@ -93,11 +94,28 @@ class LibrarySyncService:
                 continue
 
             title = getattr(entry, "title", None) or (entry.get("title") if isinstance(entry, dict) else None) or ""
+            english_title = getattr(entry, "english_title", None) or (
+                entry.get("english_title") if isinstance(entry, dict) else None
+            )
+            year = getattr(entry, "year", None) or (
+                entry.get("year") if isinstance(entry, dict) else None
+            )
+            poster = getattr(entry, "poster", None) or (
+                entry.get("poster") if isinstance(entry, dict) else None
+            )
             source_id = _slug_from_url(url)
             if not source_id:
                 continue
 
-            media = self._ensure_media_item(url, content_type, source_id, title)
+            media = self._ensure_media_item(
+                url,
+                content_type,
+                source_id,
+                title,
+                english_title=english_title,
+                year=year,
+                poster=poster,
+            )
             if media is None:
                 continue
             self.access_service.record_access(
@@ -112,21 +130,67 @@ class LibrarySyncService:
         return LibrarySyncResult(account_id, len(entries), mappings)
 
     def _ensure_media_item(
-        self, url: str, content_type: ContentType, source_id: str, title: str
+        self,
+        url: str,
+        content_type: ContentType,
+        source_id: str,
+        title: str,
+        *,
+        english_title: str | None = None,
+        year: int | None = None,
+        poster: str | None = None,
     ) -> MediaItem | None:
         existing = self.media_repo.get_media_item(url)
         if existing is not None:
+            needs_enrich = (
+                (english_title and not existing.title_english)
+                or (year and not existing.year)
+                or (title and not existing.title_khmer)
+            )
+            if needs_enrich:
+                updated = MediaItem(
+                    id=existing.id,
+                    content_type=existing.content_type,
+                    source_site=existing.source_site,
+                    source_id=existing.source_id,
+                    canonical_url=existing.canonical_url,
+                    title_khmer=existing.title_khmer or (title or None),
+                    title_english=existing.title_english or english_title,
+                    title_original=existing.title_original,
+                    synopsis_khmer=existing.synopsis_khmer,
+                    synopsis_english=existing.synopsis_english,
+                    release_date=existing.release_date,
+                    year=existing.year or year,
+                    age_rating=existing.age_rating,
+                    khdiamond_rating=existing.khdiamond_rating,
+                    imdb_rating=existing.imdb_rating,
+                    tmdb_rating=existing.tmdb_rating,
+                    availability_state=existing.availability_state,
+                    metadata_synced_at=utc_now(),
+                )
+                existing, _ = self.media_repo.upsert_media_item(updated)
+            if poster and not self.media_repo.list_artwork(existing.id):
+                self.media_repo.upsert_artwork(
+                    Artwork(media_item_id=existing.id, kind="poster", remote_url=poster)
+                )
             return existing
+
         item = MediaItem(
             content_type=content_type,
             source_site="khdiamond.net",
             source_id=source_id,
             canonical_url=url,
             title_khmer=title or None,
+            title_english=english_title or None,
+            year=year,
             availability_state=MediaState.IN_ACCOUNT_LIBRARY,
             metadata_synced_at=utc_now(),
         )
         saved, _created = self.media_repo.upsert_media_item(item)
+        if poster:
+            self.media_repo.upsert_artwork(
+                Artwork(media_item_id=saved.id, kind="poster", remote_url=poster)
+            )
         return saved
 
     def _default_fetcher(self, session, *, pages=None, timeout=30):

@@ -67,7 +67,10 @@ def _apply_cookies(session, cookies: dict[str, str]) -> None:
     setter = getattr(jar, "set", None)
     if callable(setter):
         for k, v in cookies.items():
-            setter(k, v)
+            try:
+                setter(k, v, domain="khdiamond.net", path="/")
+            except TypeError:
+                setter(k, v)
         return
     updater = getattr(jar, "update", None)
     if callable(updater):

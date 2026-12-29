@@ -374,6 +374,21 @@ def _pick_variant(variants: list[tuple[int, str, str]], quality: str):
         match = re.fullmatch(r"\d+x(\d+)", variant[1])
         if match and match.group(1) == requested:
             return variant
+    if requested.isdigit():
+        target_h = int(requested)
+        ranked: list[tuple[int, int, tuple[int, str, str]]] = []
+        for idx, variant in enumerate(variants):
+            m_wh = re.fullmatch(r"(\d+)x(\d+)", variant[1])
+            if not m_wh:
+                continue
+            w, h = int(m_wh.group(1)), int(m_wh.group(2))
+            # Handle 2.39:1 cinemascope crops (e.g. 1920x800 -> 1080p tier, 1280x534 -> 720p tier)
+            effective_h = max(h, round(w * 9 / 16)) if w > h else h
+            dist = min(abs(h - target_h), abs(effective_h - target_h))
+            ranked.append((dist, idx, variant))
+        if ranked:
+            ranked.sort(key=lambda item: (item[0], item[1]))
+            return ranked[0][2]
     return variants[0]
 
 
@@ -459,6 +474,24 @@ def _raise_for_access(response, *, what: str) -> None:
 
 
 _LOGIN_PATH_MARKERS = ("/my-account", "/login", "wp-login")
+_PURCHASE_GATE_MARKERS = (
+    "ពិនិត្យការបញ្ជាទិញរបស់អ្នក",
+    "ទិញម្តង មើលបានរហូត",
+    "បញ្ចូលទឹកប្រាក់",
+    "ភាពយន្តដែលបានទិញរួចមិនអាចបង្វិល",
+)
+
+
+def _response_rotated_login_cookie(response) -> bool:
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return False
+    multi = getattr(headers, "multi_items", None)
+    items = multi() if callable(multi) else headers.items()
+    for k, v in items:
+        if str(k).lower() == "set-cookie" and "khdiamond_rfr_lgck" in str(v):
+            return True
+    return False
 
 
 def _looks_like_login_redirect(response, requested_url: str) -> bool:
@@ -487,6 +520,15 @@ def resolve_episode(session, url: str, quality: str = "1080",
         r = session.get(url, timeout=timeout, headers={"Referer": BASE_URL + "/"})
     except Exception:
         return None
+    if _response_rotated_login_cookie(r):
+        # First visit after dooplay_login rotates wordpress_sec_ cookies via khdiamond_rfr_lgck;
+        # reload once so dtAjax.nonce matches the rotated cookie jar.
+        try:
+            r_fresh = session.get(url, timeout=timeout, headers={"Referer": BASE_URL + "/"})
+            if getattr(r_fresh, "status_code", 0) == 200:
+                r = r_fresh
+        except Exception:
+            pass
     if strict:
         _raise_for_access(r, what="media page")
         if r.status_code == 200 and _looks_like_login_redirect(r, url):
@@ -502,11 +544,14 @@ def resolve_episode(session, url: str, quality: str = "1080",
     title = _get_title(page_html)
     nonce = _get_nonce(page_html)
     candidates = _player_candidates(page_html)
-    if not (nonce and candidates):
+    non_trailer_candidates = [
+        opt for opt in candidates if opt["nume"].strip().lower() != "trailer"
+    ]
+    if not (nonce and non_trailer_candidates):
         if strict:
             if "dooplay_login" in page_html:
                 raise AuthenticationError("session not authenticated (login form served)")
-            if "ពិនិត្យការបញ្ជាទិញរបស់អ្នក" in page_html:
+            if any(m in page_html for m in _PURCHASE_GATE_MARKERS):
                 raise EntitlementDeniedError("content requires purchase/entitlement")
         return None
 

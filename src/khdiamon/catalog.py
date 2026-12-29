@@ -25,6 +25,7 @@ logger = logging.getLogger("khdiamon.catalog")
 BASE_URL = "https://khdiamond.net"
 AUTHORIZED_ROOT = "khdiamond.net"
 MOVIE_HOSTS = frozenset({AUTHORIZED_ROOT, "www." + AUTHORIZED_ROOT})
+TRUSTED_IMAGE_HOSTS = frozenset({"image.tmdb.org"})
 CATALOG_URL = BASE_URL + "/movies/"
 TVSHOWS_CATALOG_URL = BASE_URL + "/tvshows/"
 RESERVED_SLUGS = frozenset({"feed"})
@@ -63,6 +64,22 @@ def is_authorized_page_url(url: str) -> bool:
         return False
     host = parts.hostname.lower().rstrip(".")
     return host == AUTHORIZED_ROOT or host.endswith("." + AUTHORIZED_ROOT)
+
+
+def is_authorized_poster_url(url: str) -> bool:
+    """True for safe poster image URLs on khdiamond.net or image.tmdb.org."""
+    if is_authorized_page_url(url):
+        return True
+    if not url:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or parts.username or parts.password:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    return host in TRUSTED_IMAGE_HOSTS
 
 
 def _canonical_route_url(
@@ -262,7 +279,7 @@ class _MovieHTMLParser(HTMLParser):
             if src:
                 absolute = urljoin(self.base_url, src)
                 if (
-                    is_authorized_page_url(absolute)
+                    is_authorized_poster_url(absolute)
                     and "themes/dooplay/assets" not in absolute
                     and "ssss2.png" not in absolute
                     and not article["poster"]
@@ -328,6 +345,77 @@ class _MovieHTMLParser(HTMLParser):
             })
 
 
+def _parse_modern_kg_cards(
+    html: str,
+    base_url: str,
+    url_normalizer: Callable[[str, str], str | None],
+) -> list[dict]:
+    """Parse post-2026 KhDiamond v2 anchor cards (``a.c``, ``a.r``, ``a.khd-cw-card``, ``a.kl-c``)."""
+    try:
+        from bs4 import BeautifulSoup
+    except Exception:
+        return []
+
+    soup = BeautifulSoup(html or "", "html.parser")
+    results: list[dict] = []
+    for anchor in soup.select("a.c[href], a.r[href], a.khd-cw-card[href], a.kl-c[href]"):
+        href = str(anchor.get("href") or "").strip()
+        canonical = url_normalizer(href, base_url) if href else None
+        if not canonical:
+            continue
+
+        title = ""
+        for sel in ("h2", "h3", "strong.t", ".kl-t", ".khd-cw-title", ".title"):
+            el = anchor.select_one(sel)
+            if el:
+                title = _normalize(el.get_text(" ", strip=True))
+                if title:
+                    break
+        if not title:
+            img_for_alt = anchor.find("img")
+            if img_for_alt and img_for_alt.get("alt"):
+                title = _normalize(str(img_for_alt.get("alt")))
+        if not title:
+            continue
+
+        year: str | None = None
+        for meta_sel in ("span.m", "span.c", ".kl-m", ".meta"):
+            m_el = anchor.select_one(meta_sel)
+            if m_el:
+                ym = re.search(r"\b((?:19|20)\d{2})\b", m_el.get_text(" ", strip=True))
+                if ym:
+                    year = ym.group(1)
+                    break
+
+        poster: str | None = None
+        img = anchor.find("img")
+        if img:
+            raw_src = (
+                img.get("data-src")
+                or img.get("data-lazy-src")
+                or img.get("src")
+                or ""
+            )
+            if raw_src:
+                abs_poster = urljoin(base_url, str(raw_src).strip())
+                if (
+                    is_authorized_poster_url(abs_poster)
+                    and "themes/dooplay/assets" not in abs_poster
+                    and "ssss2.png" not in abs_poster
+                ):
+                    poster = abs_poster
+
+        results.append(
+            {
+                "title": title,
+                "url": canonical,
+                "year": year,
+                "poster": poster,
+            }
+        )
+    return results
+
+
 def _parse_catalog_entries(
     html: str,
     base_url: str = BASE_URL,
@@ -339,8 +427,12 @@ def _parse_catalog_entries(
         parser.close()
     except Exception as exc:  # malformed HTML must not abort discovery
         logger.warning("catalog HTML parse warning: %s", exc)
+
+    combined_raw = list(parser.found)
+    combined_raw.extend(_parse_modern_kg_cards(html, base_url, url_normalizer))
+
     movies: dict[str, Movie] = {}
-    for raw in parser.found:
+    for raw in combined_raw:
         url = raw["url"]
         current = movies.get(url)
         if current is None:
@@ -446,6 +538,32 @@ def parse_pagination(html: str, page_url: str = CATALOG_URL) -> Pagination:
     match = _PAGE_TEXT_RE.search(_normalize(" ".join(parser.text)))
     current = int(match.group(1)) if match else None
     total = int(match.group(2)) if match else None
+
+    # Support post-2026 KhDiamond `.wd` pagination (`<span aria-current="page">1</span>` + `/page/N/`)
+    if current is None and html:
+        m_cur = re.search(
+            r'<span[^>]*aria-current=["\']page["\'][^>]*>\s*(\d+)\s*</span>',
+            html,
+            re.IGNORECASE,
+        )
+        if m_cur:
+            current = int(m_cur.group(1))
+        elif _page_number(page_url) is not None and parser.hrefs:
+            if any(_page_number(urljoin(page_url, h)) is not None for h in parser.hrefs):
+                current = _page_number(page_url)
+
+    page_numbers_seen: list[int] = []
+    for href in parser.hrefs:
+        absolute = urljoin(page_url, href)
+        num = _page_number(absolute)
+        if num is not None:
+            if not is_authorized_page_url(absolute):
+                raise UntrustedUrlError(f"pagination link left the authorized site: {absolute}")
+            page_numbers_seen.append(num)
+
+    if total is None and current is not None and page_numbers_seen:
+        total = max([current, *page_numbers_seen])
+
     next_url: str | None = None
     for href in parser.hrefs:
         absolute = urljoin(page_url, href)
@@ -500,7 +618,12 @@ def iter_catalog(
                 f"catalog page {pages} returned HTTP {getattr(response, 'status_code', '?')}"
             )
         final_url = validate_response_url(response, url)
-        is_tvshows = "/tvshows" in urlsplit(final_url).path.lower()
+        final_path = urlsplit(final_url).path.lower()
+        if "/my-account" in final_path or "wp-login" in final_path:
+            raise CatalogError(
+                "catalog endpoint redirected to login; enroll an active account to scan /movies/"
+            )
+        is_tvshows = "/tvshows" in final_path
         movies = (
             parse_series_catalog(response.text, final_url)
             if is_tvshows

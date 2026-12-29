@@ -22,7 +22,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from khdiamon.core.models import AccountStatus, FileVerificationStatus, JobStatus
+from khdiamon.core.models import (
+    AccessState,
+    AccountStatus,
+    FileVerificationStatus,
+    JobStatus,
+)
 from khdiamon.interfaces.api.deps import get_engine
 from khdiamon.network import (
     BASE_URL,
@@ -40,6 +45,7 @@ except Exception:  # pragma: no cover
 router = APIRouter(tags=["streaming"])
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB chunks for high throughput and low Termux RAM usage
+LOCAL_TS_SEGMENT_BYTES = 188 * 20000  # 3,760,000 bytes (exact multiple of 188-byte MPEG-TS packets)
 _HLS_CACHE_MAX = 64
 _HLS_CACHE_TTL_SECONDS = 60 * 60  # 60 minutes for full-length movies
 _account_resolve_locks: dict[str, threading.Lock] = {}
@@ -419,6 +425,91 @@ def download_media_file(
     return _serve_media_file(request, path, as_download=True, download_name=dl_name)
 
 
+@router.get("/media-files/{file_id}/local.m3u8")
+def local_mpegts_hls_playlist(
+    file_id: str,
+    engine=Depends(get_engine),
+) -> Response:
+    """Serve a virtual VOD HLS playlist over a local MPEG-TS file (188-byte aligned)
+    so hls.js can transmux and play raw TS downloads smoothly even when ffmpeg is absent."""
+    record = engine.file_repo.get(file_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Media file record not found")
+    path = resolve_local_media_file_path(record, engine.library_root)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Local media file is not present on disk")
+
+    file_size = int(path.stat().st_size)
+    if file_size <= 0:
+        raise HTTPException(status_code=404, detail="Media file is empty")
+
+    num_chunks = max(1, math.ceil(file_size / LOCAL_TS_SEGMENT_BYTES))
+    total_dur = float(record.duration_seconds or 0.0)
+    if total_dur <= 0:
+        # Estimate ~1.5 Mbps (~187.5 KB/s) if ffprobe wasn't installed to record duration
+        total_dur = max(6.0, file_size / (187_500.0))
+
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+    ]
+    seg_entries: list[tuple[int, float]] = []
+    max_seg_dur = 6.0
+    for idx in range(num_chunks):
+        start = idx * LOCAL_TS_SEGMENT_BYTES
+        end = min(file_size, start + LOCAL_TS_SEGMENT_BYTES)
+        byte_len = max(1, end - start)
+        seg_dur = max(0.5, total_dur * (byte_len / file_size))
+        if seg_dur > max_seg_dur:
+            max_seg_dur = seg_dur
+        seg_entries.append((idx, seg_dur))
+
+    lines.append(f"#EXT-X-TARGETDURATION:{max(6, int(math.ceil(max_seg_dur)))}")
+    lines.append("#EXT-X-MEDIA-SEQUENCE:0")
+    for idx, seg_dur in seg_entries:
+        lines.append(f"#EXTINF:{seg_dur:.6f},")
+        lines.append(f"/api/v1/media-files/{file_id}/local-seg/{idx}.ts")
+    lines.append("#EXT-X-ENDLIST")
+
+    return Response(
+        content="\n".join(lines) + "\n",
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/media-files/{file_id}/local-seg/{chunk_index}.ts")
+def local_mpegts_hls_segment(
+    file_id: str,
+    chunk_index: int,
+    engine=Depends(get_engine),
+) -> Response:
+    """Serve a single 188-byte-aligned MPEG-TS slice from a local media file."""
+    record = engine.file_repo.get(file_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Media file record not found")
+    path = resolve_local_media_file_path(record, engine.library_root)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Local media file is not present on disk")
+
+    file_size = int(path.stat().st_size)
+    start = chunk_index * LOCAL_TS_SEGMENT_BYTES
+    if chunk_index < 0 or start >= file_size:
+        raise HTTPException(status_code=404, detail="Chunk index out of range")
+    length = min(LOCAL_TS_SEGMENT_BYTES, file_size - start)
+
+    return StreamingResponse(
+        _iter_file_range(path, start, length),
+        status_code=200,
+        media_type="video/mp2t",
+        headers={
+            "Content-Length": str(length),
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
 @router.get("/stream/media/{media_id}/info")
 def get_media_playback_info(
     media_id: str,
@@ -452,6 +543,9 @@ def get_media_playback_info(
                     "mime_type": mime_type,
                     "is_mpegts_in_mp4": is_ts_in_mp4,
                     "stream_url": f"/api/v1/media-files/{f.id}/stream",
+                    "local_hls_url": f"/api/v1/media-files/{f.id}/local.m3u8"
+                    if is_ts_in_mp4
+                    else None,
                     "download_url": f"/api/v1/media-files/{f.id}/download",
                 }
             )
@@ -550,7 +644,7 @@ def live_hls_playlist(
     chosen_account = None
     last_err = "Could not resolve a playable stream from source"
 
-    for account in candidates[:8]:
+    for idx_cand, account in enumerate(candidates):
         acct_lock = _lock_for_account(account.id)
         try:
             with acct_lock:
@@ -566,6 +660,13 @@ def live_hls_playlist(
                 resolved_ep = ep_data
                 chosen_account = account
                 engine.account_repo.record_auth_result(account.id, status=AccountStatus.VALID)
+                engine.access.record_access(
+                    account.id,
+                    media_id,
+                    episode_id=episode_id,
+                    access_state=AccessState.CONFIRMED,
+                    evidence_source="live_stream",
+                )
                 break
         except AuthenticationError as exc:
             with acct_lock:
@@ -576,7 +677,7 @@ def live_hls_playlist(
             last_err = "Account session expired; rotated to next shared account"
             continue
         except EntitlementDeniedError:
-            last_err = "Shared account is not entitled to this title"
+            last_err = "No account in the shared pool has purchased this title"
             continue
         except Exception as exc:  # noqa: BLE001
             last_err = f"Stream resolution error ({type(exc).__name__})"

@@ -313,6 +313,7 @@ class DownloadQueueService:
         *,
         file_path: Path | str,
         resolved_quality: str | None = None,
+        duration_seconds: float | None = None,
     ) -> tuple[DownloadJob, MediaFile]:
         """Complete a job ONLY after verifying that a real non-empty local file exists."""
         job = self.job_repo.get(job_id)
@@ -325,6 +326,7 @@ class DownloadQueueService:
             job_id=job.id,
             file_path=file_path,
             quality=resolved_quality or job.requested_quality,
+            duration_seconds=duration_seconds,
         )
         now = utc_now()
         updated = self.job_repo.update(

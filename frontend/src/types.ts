@@ -179,6 +179,7 @@ export interface PlaybackLocalSource {
   mime_type: string;
   is_mpegts_in_mp4: boolean;
   stream_url: string;
+  local_hls_url?: string | null;
   download_url: string;
 }
 

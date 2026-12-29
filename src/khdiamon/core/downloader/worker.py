@@ -207,10 +207,13 @@ class DownloadWorker:
             return
 
         try:
-            session = self.session_pool.get_session(account, account_id=account_id)
-            episode = self._resolve(job, session)
+            episode, active_account = self._resolve_with_fallback(job, account)
             if episode is None:
                 raise _ResolveError("could not resolve a playable source")
+            account = active_account
+            account_id = active_account.id
+            if job.assigned_account_id != account_id:
+                self.queue.job_repo.update(job_id, assigned_account_id=account_id)
             dest = self._target_path(job)
             self._ensure_disk_space(dest.parent)
             self._download(job, episode, dest, account)
@@ -218,6 +221,7 @@ class DownloadWorker:
                 job_id,
                 file_path=dest,
                 resolved_quality=episode.get("quality"),
+                duration_seconds=episode.get("duration_seconds"),
             )
             self.account_repo.record_auth_result(account_id, status=AccountStatus.VALID)
         except AuthenticationError as exc:
@@ -289,6 +293,77 @@ class DownloadWorker:
                 message=str(exc),
                 account_id=account_id,
             )
+
+    def _resolve_with_fallback(self, job, primary_account: Account):
+        """Resolve playable source on assigned account, rotating across healthy pool accounts
+        if the initial account lacks entitlement or its session expired."""
+        candidates: list[Account] = [primary_account]
+        seen = {primary_account.id}
+
+        access_svc = getattr(self.queue, "access_service", None)
+        if access_svc is not None:
+            for mapping in access_svc.eligible_mappings(
+                job.media_item_id, episode_id=job.episode_id
+            ):
+                if mapping.account_id not in seen:
+                    acc = self.account_repo.get(mapping.account_id)
+                    if acc is not None and acc.enabled and acc.authorized:
+                        candidates.append(acc)
+                        seen.add(acc.id)
+
+        for acc in self.account_repo.list_accounts(only_enabled=True):
+            if acc.id not in seen and acc.authorized:
+                st = getattr(acc.status, "value", str(acc.status))
+                if st not in (
+                    AccountStatus.DISABLED.value,
+                    AccountStatus.INVALID.value,
+                    AccountStatus.NEEDS_REAUTH.value,
+                ):
+                    candidates.append(acc)
+                    seen.add(acc.id)
+
+        last_auth_exc: AuthenticationError | None = None
+        last_ent_exc: EntitlementDeniedError | None = None
+
+        for idx, cand in enumerate(candidates):
+            try:
+                session = self.session_pool.get_session(cand, account_id=cand.id)
+                ep = self._resolve(job, session)
+                if ep is not None:
+                    if idx > 0 and access_svc is not None:
+                        from khdiamon.core.models import AccessState
+
+                        access_svc.record_access(
+                            cand.id,
+                            job.media_item_id,
+                            episode_id=job.episode_id,
+                            access_state=AccessState.CONFIRMED,
+                            evidence_source="worker_pool_fallback",
+                        )
+                    return ep, cand
+            except AuthenticationError as exc:
+                self.session_pool.invalidate(cand.id)
+                self.account_repo.record_auth_result(
+                    cand.id, status=AccountStatus.NEEDS_REAUTH, error=str(exc)
+                )
+                last_auth_exc = exc
+                continue
+            except EntitlementDeniedError as exc:
+                if access_svc is not None:
+                    access_svc.mark_entitlement_denied(
+                        cand.id,
+                        job.media_item_id,
+                        episode_id=job.episode_id,
+                        reason=str(exc),
+                    )
+                last_ent_exc = exc
+                continue
+
+        if last_ent_exc is not None:
+            raise last_ent_exc
+        if last_auth_exc is not None:
+            raise last_auth_exc
+        return None, primary_account
 
     def _resolve(self, job, session):
         return resolve_episode(

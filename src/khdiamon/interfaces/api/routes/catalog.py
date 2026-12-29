@@ -193,7 +193,20 @@ def run_public_scan(
 ) -> dict[str, Any]:
     from khdiamon.network import make_session
 
-    session = make_session()
+    # Post-2026 khdiamond.net redirects unauthenticated /movies/ requests to /my-account/?action=log-in.
+    # Reuse a healthy authenticated session from the shared pool when available.
+    pool_session = None
+    for acct in engine.accounts.list_accounts(only_enabled=True):
+        if not acct.authorized:
+            continue
+        try:
+            pool_session = engine.session_pool.get_session(acct, account_id=acct.id)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+
+    owns_session = pool_session is None
+    session = pool_session if pool_session is not None else make_session()
     try:
         if body.scope == "tvshows":
             scan = engine.catalog.scan_public_tvshows(
@@ -204,7 +217,8 @@ def run_public_scan(
                 session, max_pages=body.max_pages, timeout=body.timeout
             )
     finally:
-        close = getattr(session, "close", None)
-        if callable(close):
-            close()
+        if owns_session:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
     return _scan_to_dict(scan)

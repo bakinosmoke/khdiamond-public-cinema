@@ -94,6 +94,7 @@ class LibraryService:
         episode_id: str | None = None,
         job_id: str | None = None,
         quality: str | None = None,
+        duration_seconds: float | None = None,
     ) -> MediaFile:
         """Verify that a real non-empty file exists, compute SHA-256 & optional FFprobe meta, and persist."""
         path = Path(file_path).expanduser().resolve()
@@ -107,7 +108,11 @@ class LibraryService:
         container = path.suffix.lstrip(".").lower() or None
         width: int | None = None
         height: int | None = None
-        duration: float | None = None
+        duration: float | None = (
+            float(duration_seconds)
+            if (duration_seconds is not None and float(duration_seconds) > 0)
+            else None
+        )
 
         if shutil.which("ffprobe"):
             meta = ffprobe_meta(str(path))
@@ -115,7 +120,8 @@ class LibraryService:
                 width = meta.get("width") or None
                 height = meta.get("height") or None
                 dur = meta.get("duration")
-                duration = float(dur) if dur else None
+                if dur:
+                    duration = float(dur)
 
         now = utc_now()
         record = MediaFile(

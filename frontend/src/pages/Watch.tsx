@@ -18,6 +18,7 @@ import {
   fetchPlaybackInfo,
   liveHlsPlaylistUrl,
   mediaFileStreamUrl,
+  resolveApiUrl,
 } from '../api';
 import FastDownloadButton from '../components/FastDownloadButton';
 import { Alert, Badge, ErrorState, LoadingState, Spinner } from '../components/ui';
@@ -81,15 +82,13 @@ export default function Watch() {
         setDetail(det);
         setPlayback(pb);
 
-        // Prefer instant local MP4 file when it is a clean MP4; if local is legacy TS-in-MP4
-        // and live stream is available, still try local first or allow 1-click switch
+        // Prefer local disk playback whenever any local file exists on disk
+        // (clean MP4 uses native HTTP 206 Range; MPEG-TS-in-MP4 uses local hls.js transmuxing!)
         const usableLocal = pb.local_files.find((f) => !f.is_mpegts_in_mp4) ?? pb.local_files[0];
-        if (usableLocal && !usableLocal.is_mpegts_in_mp4) {
+        if (usableLocal) {
           setMode('local');
         } else if (pb.can_live_stream) {
           setMode('live');
-        } else if (usableLocal) {
-          setMode('local');
         }
 
         const saved = getWatchProgress(`${id}${episodeId ? `:${episodeId}` : ''}`);
@@ -141,6 +140,43 @@ export default function Watch() {
     };
 
     if (mode === 'local' && activeLocal) {
+      if (activeLocal.is_mpegts_in_mp4 && activeLocal.local_hls_url && Hls.isSupported()) {
+        // Local MPEG-TS file (downloaded when ffmpeg was absent) -> instant local hls.js transmux!
+        const localPlaylist = resolveApiUrl(activeLocal.local_hls_url);
+        setBufferingStream(false);
+        const startPos =
+          pendingSeekRef.current != null && pendingSeekRef.current > 0
+            ? pendingSeekRef.current
+            : -1;
+        const hls = new Hls({
+          enableWorker: true,
+          startPosition: startPos,
+          maxBufferLength: 30,
+          maxMaxBufferLength: 90,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(localPlaylist);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          video.playbackRate = speedRef.current;
+          if (pendingSeekRef.current != null && pendingSeekRef.current > 0) {
+            const target = pendingSeekRef.current;
+            pendingSeekRef.current = null;
+            try {
+              video.currentTime = target;
+            } catch {
+              // startPosition handles initial position
+            }
+          }
+          autoPlayAfterSwitchRef.current = false;
+          video.play().catch(() => {});
+        });
+        return () => {
+          hls.destroy();
+          if (hlsRef.current === hls) hlsRef.current = null;
+        };
+      }
+
       setBufferingStream(false);
       video.src = mediaFileStreamUrl(activeLocal.file_id);
       video.addEventListener('loadedmetadata', applyPendingState, { once: true });
