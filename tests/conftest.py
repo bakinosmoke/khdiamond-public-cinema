@@ -67,7 +67,7 @@ _cffi_mod.requests = _requests_mod
 _cffi_mod.__version__ = "1.0-stub"
 sys.modules["curl_cffi"] = _cffi_mod
 
-from khdiamon.accounts import AccountManager
+from khdiamon.accounts import AccountManager  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Fixtures

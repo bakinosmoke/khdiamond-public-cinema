@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -142,8 +143,7 @@ async def _download_segments(
     if retries < 1:
         raise ValueError("retries must be >= 1")
     state_dir.mkdir(parents=True, exist_ok=True)
-    if _cffi_requests is None:
-        raise RuntimeError("curl_cffi is required for downloads")
+    use_std_requests = _cffi_requests is None or _AsyncSession is object
     if any(not is_safe_http_url(url) for url in segments):
         raise ValueError("segment list contains an unsafe or non-HTTP URL")
 
@@ -187,6 +187,8 @@ async def _download_segments(
         _atomic_json_write(manifest_path, resume_state)
 
     state_lock = asyncio.Lock()
+    dirty_since_flush = 0
+    last_flush_ts = time.monotonic()
 
     def _notify_progress(done: int, total: int) -> None:
         if progress is not None and task_id is not None:
@@ -200,9 +202,39 @@ async def _download_segments(
             except Exception:  # user callbacks must not affect transfer correctness
                 logger.debug("segment callback failed", exc_info=True)
 
+    class _StdRequestsAsyncAdapter:
+        """Pure-Python requests fallback when curl_cffi wheels are unavailable (e.g. Termux arm64)."""
+
+        def __init__(self) -> None:
+            import requests as _std_req
+
+            self._sess = _std_req.Session()
+            adapter = _std_req.adapters.HTTPAdapter(
+                pool_connections=max(8, parallel), pool_maxsize=max(16, parallel * 2)
+            )
+            self._sess.mount("https://", adapter)
+            self._sess.mount("http://", adapter)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            self._sess.close()
+
+        async def get(self, url: str, headers: dict, timeout: int):
+            return await asyncio.to_thread(
+                self._sess.get, url, headers=headers, timeout=timeout
+            )
+
+    session_ctx = (
+        _StdRequestsAsyncAdapter()
+        if use_std_requests
+        else _AsyncSession(impersonate="chrome120")  # type: ignore[operator]
+    )
+
     # FIX: share ONE AsyncSession across all segment fetches instead of creating
     # a new session per segment*attempt (massive FD/connection-pool leak).
-    async with _AsyncSession(impersonate="chrome120") as shared_session:  # type: ignore[attr-defined]
+    async with session_ctx as shared_session:
 
         async def _fetch(i: int, url: str) -> None:
             dest = state_dir / f"seg_{i:05d}.ts"
@@ -233,12 +265,18 @@ async def _download_segments(
                     tmp.write_bytes(data)
                     tmp.replace(dest)
                     if fingerprint is not None:
+                        nonlocal dirty_since_flush, last_flush_ts
                         digest = hashlib.sha256(data).hexdigest()
                         async with state_lock:
                             hashes = resume_state.setdefault("hashes", {})
                             if isinstance(hashes, dict):
                                 hashes[str(i)] = digest
-                            _atomic_json_write(manifest_path, resume_state)
+                            dirty_since_flush += 1
+                            now_m = time.monotonic()
+                            if dirty_since_flush >= 25 or (now_m - last_flush_ts) >= 2.5:
+                                _atomic_json_write(manifest_path, resume_state)
+                                dirty_since_flush = 0
+                                last_flush_ts = now_m
                     result["ok"] = int(result["ok"]) + 1  # type: ignore[arg-type]
                     result["bytes"] = int(result["bytes"]) + len(data)  # type: ignore[arg-type]
                     _notify_progress(int(result["ok"]) + int(result["resumed"]), len(segments))
@@ -260,6 +298,12 @@ async def _download_segments(
         except asyncio.CancelledError:
             result["cancelled"] = True
             raise
+        finally:
+            if fingerprint is not None and dirty_since_flush > 0:
+                try:
+                    _atomic_json_write(manifest_path, resume_state)
+                except OSError:
+                    pass
         if cancel_event is not None and cancel_event.is_set():
             result["cancelled"] = True
         return result

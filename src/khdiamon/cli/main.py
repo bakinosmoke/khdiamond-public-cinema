@@ -413,6 +413,7 @@ def main(argv=None) -> int:
     cfg = load_config()
 
     from khdiamon.interfaces.cli.core_commands import (
+        cmd_bot,
         cmd_catalog,
         cmd_db,
         cmd_enroll,
@@ -433,6 +434,7 @@ def main(argv=None) -> int:
         "download": cmd_download,
         "diag": cmd_diag,
         "api": cmd_api,
+        "bot": lambda a, c: cmd_bot(a, c, Path(BASE_DIR)),
         "db": lambda a, c: cmd_db(a, c, Path(BASE_DIR)),
         "catalog": lambda a, c: cmd_catalog(a, c, Path(BASE_DIR)),
         "metadata": lambda a, c: cmd_metadata(a, c, Path(BASE_DIR)),

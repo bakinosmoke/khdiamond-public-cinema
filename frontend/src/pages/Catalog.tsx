@@ -1,383 +1,487 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import {
-  Clapperboard,
-  Download,
-  Film,
-  Globe,
-  Lock,
-  Play,
-  RefreshCw,
-  Search,
-  Star,
-  Tv,
-} from 'lucide-react';
-import { fetchCatalog, fetchGenres, fetchMetadata, startScan } from '../api';
-import FastDownloadButton from '../components/FastDownloadButton';
-import { Alert, EmptyState, ErrorState, LoadingState, Spinner } from '../components/ui';
-import { useAppActions } from '../context';
-import type { CatalogResponse, Genre, MediaItem } from '../types';
-import { displayTitle } from '../utils';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { Clapperboard, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { fetchCatalog, fetchGenres } from '../api';
+import MediaCard from '../components/MediaCard';
+import { EmptyState, ErrorState, LoadingState } from '../components/ui';
+import { useCinemaPrefs } from '../i18n';
+import type { CatalogResponse, Genre } from '../types';
 
 const PAGE_SIZE = 24;
+const YEAR_PRESETS = [
+  '2026',
+  '2025',
+  '2024',
+  '2023',
+  '2022',
+  '2021',
+  '2020',
+  '2019',
+  '2018',
+  '2017',
+  '2016',
+  '2015',
+];
 
-function Poster({ item }: { item: MediaItem }) {
-  if (item.poster_url) {
-    return (
-      <div className="poster">
-        <img src={item.poster_url} alt={displayTitle(item)} loading="lazy" />
-      </div>
-    );
+type TabKind = 'ALL' | 'MOVIE' | 'TV_SERIES' | 'LOCAL';
+
+function parseTab(params: URLSearchParams): TabKind {
+  if (params.get('local') === '1') return 'LOCAL';
+  const rawType = (params.get('type') ?? '').trim().toUpperCase();
+  if (rawType === 'TV_SERIES' || rawType === 'SERIES' || rawType === 'TVSHOWS') {
+    return 'TV_SERIES';
   }
-  return (
-    <div className="poster">
-      {item.content_type === 'TV_SERIES' ? <Tv size={34} /> : <Film size={34} />}
-    </div>
-  );
+  if (rawType === 'MOVIE' || rawType === 'MOVIES') {
+    return 'MOVIE';
+  }
+  return 'ALL';
 }
 
 export default function Catalog() {
-  const navigate = useNavigate();
-  const [urlParams] = useSearchParams();
-  const { isAdmin, requestAdminUnlock } = useAppActions();
+  const [urlParams, setUrlParams] = useSearchParams();
+  const { t } = useCinemaPrefs();
 
-  const initialType =
-    urlParams.get('type')?.toUpperCase() === 'TV_SERIES' ? 'TV_SERIES' : 'MOVIE';
-  const initialQuery = urlParams.get('q') ?? '';
+  const tab = parseTab(urlParams);
+  const urlQ = urlParams.get('q') ?? '';
+  const genre = urlParams.get('genre') ?? '';
+  const provider = urlParams.get('provider') ?? '';
+  const year = urlParams.get('year') ?? '';
+  const minRating = urlParams.get('rating') ?? '';
+  const sort = urlParams.get('sort') || 'latest';
+  const rawPage = Number.parseInt(urlParams.get('page') ?? '1', 10);
+  const currentPage = Number.isFinite(rawPage) && rawPage > 1 ? rawPage : 1;
+  const offset = (currentPage - 1) * PAGE_SIZE;
 
-  const [type, setType] = useState<'MOVIE' | 'TV_SERIES'>(initialType);
-  const [query, setQuery] = useState(initialQuery);
-  const [debouncedQuery, setDebouncedQuery] = useState(initialQuery);
-  const [year, setYear] = useState('');
-  const [genre, setGenre] = useState('');
-  const [offset, setOffset] = useState(0);
+  const [queryInput, setQueryInput] = useState(urlQ);
   const [genres, setGenres] = useState<Genre[]>([]);
+  const [genresLoadedKey, setGenresLoadedKey] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
 
   const [data, setData] = useState<CatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [fetchUrl, setFetchUrl] = useState('');
-  const [fetchingUrl, setFetchingUrl] = useState(false);
-  const [scanningScope, setScanningScope] = useState<'movies' | 'tvshows' | null>(null);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  // Sync controlled search input when user navigates via header search or Clear All
+  useEffect(() => {
+    setQueryInput(urlQ);
+  }, [urlQ]);
 
-  async function handleFetchUrl(e: React.FormEvent) {
-    e.preventDefault();
-    const cleaned = fetchUrl.trim();
-    if (!cleaned) return;
-    if (!isAdmin) {
-      requestAdminUnlock();
-      return;
-    }
-    setFetchingUrl(true);
-    setActionError(null);
-    setActionNotice(null);
-    try {
-      const detail = await fetchMetadata(cleaned);
-      setFetchUrl('');
-      navigate(`/media/${detail.media.id}`);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setFetchingUrl(false);
+  const updateParams = useCallback(
+    (patch: Record<string, string | null>, replace = false) => {
+      const next = new URLSearchParams(urlParams);
+      for (const [key, val] of Object.entries(patch)) {
+        if (val === null || val === '') {
+          next.delete(key);
+        } else {
+          next.set(key, val);
+        }
+      }
+      if (!('page' in patch)) {
+        next.delete('page');
+      }
+      setUrlParams(next, { replace });
+    },
+    [urlParams, setUrlParams],
+  );
+
+  // Debounce typed search query into URL parameter `q`
+  useEffect(() => {
+    const trimmed = queryInput.trim();
+    if (trimmed === urlQ.trim()) return;
+    const timer = window.setTimeout(() => {
+      updateParams({ q: trimmed || null }, true);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [queryInput, urlQ, updateParams]);
+
+  function selectTab(nextTab: TabKind) {
+    if (nextTab === 'LOCAL') {
+      updateParams({ local: '1', type: null });
+    } else if (nextTab === 'MOVIE' || nextTab === 'TV_SERIES') {
+      updateParams({ type: nextTab, local: null });
+    } else {
+      updateParams({ type: null, local: null });
     }
   }
 
-  async function handleScan(scope: 'movies' | 'tvshows') {
-    if (!isAdmin) {
-      requestAdminUnlock(() => {
-        void handleScan(scope);
+  // Load only non-empty genres matching the active content type & platform
+  const genreScopeKey = `${tab}|${provider}`;
+  useEffect(() => {
+    let active = true;
+    fetchGenres({
+      type: tab === 'MOVIE' || tab === 'TV_SERIES' ? tab : undefined,
+      provider: provider || undefined,
+      local_only: tab === 'LOCAL' ? true : undefined,
+      active_only: true,
+    })
+      .then((res) => {
+        if (!active) return;
+        const nextGenres = res.genres ?? [];
+        setGenres(nextGenres);
+        setGenresLoadedKey(genreScopeKey);
+      })
+      .catch(() => {
+        if (!active) return;
+        setGenres([]);
+        setGenresLoadedKey(genreScopeKey);
       });
-      return;
-    }
-    setScanningScope(scope);
-    setActionError(null);
-    setActionNotice(null);
-    try {
-      const scan = await startScan(scope, 5);
-      setActionNotice(
-        `Scanned ${scope}: status=${scan.status}, discovered=${scan.items_discovered}, new=${scan.items_new}.`,
-      );
-      setReloadKey((k) => k + 1);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setScanningScope(null);
-    }
-  }
+    return () => {
+      active = false;
+    };
+  }, [tab, provider, genreScopeKey]);
+
+  // If the user switches Movies <-> Series or Platform and the active genre doesn't exist in that scope,
+  // auto-clear the incompatible genre so they aren't stranded on an empty result grid.
+  const effectiveGenre = useMemo(() => {
+    if (!genre) return '';
+    if (genresLoadedKey !== genreScopeKey) return genre;
+    const exists = genres.some(
+      (g) => g.slug === genre || g.name.toLowerCase() === genre.toLowerCase(),
+    );
+    return exists ? genre : '';
+  }, [genre, genres, genresLoadedKey, genreScopeKey]);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQuery(query.trim()), 300);
-    return () => clearTimeout(t);
-  }, [query]);
-
-  useEffect(() => {
-    fetchGenres()
-      .then((res) => setGenres(res.genres ?? []))
-      .catch(() => setGenres([]));
-  }, []);
+    if (genre && genresLoadedKey === genreScopeKey && !effectiveGenre) {
+      updateParams({ genre: null }, true);
+    }
+  }, [genre, genresLoadedKey, genreScopeKey, effectiveGenre, updateParams]);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError(null);
+
     fetchCatalog({
-      type,
-      query: debouncedQuery || undefined,
+      type: tab === 'MOVIE' || tab === 'TV_SERIES' ? tab : undefined,
+      local_only: tab === 'LOCAL' ? true : undefined,
+      query: urlQ.trim() || undefined,
       year: year || undefined,
-      genre: genre || undefined,
+      genre: effectiveGenre || undefined,
+      provider: provider || undefined,
+      min_rating: minRating || undefined,
+      sort,
       limit: PAGE_SIZE,
       offset,
     })
       .then((res) => {
         if (active) setData(res);
       })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : String(err));
+      .catch(() => {
+        if (active) setError('Unable to load titles right now.');
       })
       .finally(() => {
         if (active) setLoading(false);
       });
+
     return () => {
       active = false;
     };
-  }, [type, debouncedQuery, year, genre, offset, reloadKey]);
+  }, [
+    tab,
+    urlQ,
+    year,
+    effectiveGenre,
+    provider,
+    minRating,
+    sort,
+    offset,
+    reloadKey,
+  ]);
 
   const total = data?.total ?? 0;
-  const totalPages = Math.max(0, Math.ceil(total / PAGE_SIZE));
-  const currentPage = Math.floor(offset / PAGE_SIZE);
-
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const items = useMemo(() => data?.items ?? [], [data]);
+  const hasFilters = Boolean(
+    tab !== 'ALL' ||
+      queryInput.trim() ||
+      effectiveGenre ||
+      provider ||
+      year ||
+      minRating ||
+      sort !== 'latest',
+  );
 
-  const setFilter = (fn: () => void) => {
-    setOffset(0);
-    fn();
-  };
+  function resetAllFilters() {
+    setQueryInput('');
+    setUrlParams({});
+  }
+
+  function goToPage(pageNum: number) {
+    const clamped = Math.max(1, Math.min(totalPages, pageNum));
+    updateParams({ page: clamped > 1 ? String(clamped) : null });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
 
   return (
     <div className="page">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Movies &amp; Series</h1>
-          <p className="page-sub">
-            Watch any movie immediately in your browser or download full MP4 files fast.
-          </p>
-        </div>
-        {isAdmin ? (
-          <div className="flex gap-sm">
+      <div className="catalog-head glass-panel">
+        <div className="catalog-head__top">
+          <div className="glass-seg" role="tablist" aria-label="Content type">
             <button
-              className="btn btn--sm"
-              disabled={scanningScope !== null}
-              onClick={() => handleScan('movies')}
+              type="button"
+              role="tab"
+              aria-selected={tab === 'ALL'}
+              className={`glass-seg__btn${tab === 'ALL' ? ' is-active' : ''}`}
+              onClick={() => selectTab('ALL')}
             >
-              {scanningScope === 'movies' ? <Spinner small /> : <RefreshCw size={14} />}
-              Scan movies
+              {t('allCinema')}
             </button>
             <button
-              className="btn btn--sm"
-              disabled={scanningScope !== null}
-              onClick={() => handleScan('tvshows')}
+              type="button"
+              role="tab"
+              aria-selected={tab === 'MOVIE'}
+              className={`glass-seg__btn${tab === 'MOVIE' ? ' is-active' : ''}`}
+              onClick={() => selectTab('MOVIE')}
             >
-              {scanningScope === 'tvshows' ? <Spinner small /> : <RefreshCw size={14} />}
-              Scan series
+              {t('movies')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'TV_SERIES'}
+              className={`glass-seg__btn${tab === 'TV_SERIES' ? ' is-active' : ''}`}
+              onClick={() => selectTab('TV_SERIES')}
+            >
+              {t('series')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'LOCAL'}
+              className={`glass-seg__btn${tab === 'LOCAL' ? ' is-active' : ''}`}
+              onClick={() => selectTab('LOCAL')}
+            >
+              {t('instantHd')}
             </button>
           </div>
-        ) : (
-          <button
-            className="btn btn--ghost btn--sm"
-            onClick={() => requestAdminUnlock()}
-            title="Unlock admin tools to add URLs or run scans"
-          >
-            <Lock size={13} /> Admin Tools
-          </button>
-        )}
-      </div>
 
-      {actionError ? <Alert kind="error">{actionError}</Alert> : null}
-      {actionNotice ? <Alert kind="success">{actionNotice}</Alert> : null}
-
-      {isAdmin ? (
-        <div className="card" style={{ marginBottom: 8, padding: 14 }}>
-          <form className="flex gap-sm" onSubmit={handleFetchUrl} style={{ flexWrap: 'wrap' }}>
-            <div style={{ position: 'relative', flex: 1, minWidth: 260 }}>
-              <Globe
-                size={15}
-                style={{
-                  position: 'absolute',
-                  left: 11,
-                  top: '50%',
-                  transform: 'translateY(-50%)',
-                  opacity: 0.55,
+          <div className="catalog-head__search">
+            <Search size={15} className="catalog-head__search-icon" />
+            <input
+              type="search"
+              className="input input--glass"
+              placeholder={t('searchPlaceholder')}
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
+            />
+            {queryInput ? (
+              <button
+                type="button"
+                className="catalog-head__clear"
+                onClick={() => {
+                  setQueryInput('');
+                  updateParams({ q: null });
                 }}
-              />
-              <input
-                className="input"
-                style={{ paddingLeft: 34, width: '100%' }}
-                value={fetchUrl}
-                onChange={(e) => setFetchUrl(e.target.value)}
-                placeholder="Admin: Paste KhDiamond URL (https://khdiamond.net/movies/... or /tvshows/...)"
-              />
-            </div>
-            <button
-              className="btn btn--primary"
-              type="submit"
-              disabled={fetchingUrl || !fetchUrl.trim()}
-            >
-              {fetchingUrl ? <Spinner small /> : <Download size={15} />}
-              Add / Fetch URL
-            </button>
-          </form>
-        </div>
-      ) : null}
-
-      <div className="toolbar">
-        <div className="tabs">
-          <button
-            className={`tab${type === 'MOVIE' ? ' active' : ''}`}
-            onClick={() => setFilter(() => setType('MOVIE'))}
-          >
-            Movies
-          </button>
-          <button
-            className={`tab${type === 'TV_SERIES' ? ' active' : ''}`}
-            onClick={() => setFilter(() => setType('TV_SERIES'))}
-          >
-            Series
-          </button>
+                aria-label="Clear search"
+              >
+                <X size={14} />
+              </button>
+            ) : null}
+          </div>
         </div>
 
-        <div className="search">
-          <Search size={16} />
-          <input
-            className="input"
-            placeholder="Search Khmer or English titles…"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setOffset(0);
-            }}
-          />
-        </div>
+        {/* Rich Filters Row (Platform, Sort, Min Rating, Year, Genre, Reset) */}
+        <div className="catalog-filters">
+          <div className="catalog-filters__icon" aria-hidden="true">
+            <SlidersHorizontal size={14} />
+          </div>
 
-        <input
-          className="input"
-          style={{ width: 110 }}
-          placeholder="Year"
-          value={year}
-          onChange={(e) => setFilter(() => setYear(e.target.value.replace(/\D/g, '')))}
-        />
-
-        {genres.length > 0 ? (
           <select
-            className="select"
-            style={{ width: 170 }}
-            value={genre}
-            onChange={(e) => setFilter(() => setGenre(e.target.value))}
+            className="select select--glass"
+            value={provider}
+            onChange={(e) => updateParams({ provider: e.target.value || null })}
+            aria-label="Platform"
           >
-            <option value="">All genres</option>
-            {genres.map((g) => (
-              <option key={g.id} value={g.slug}>
-                {g.name}
+            <option value="">All Platforms</option>
+            <option value="khdiamond">KhDiamond</option>
+            <option value="sabayflix">SabayFlix</option>
+          </select>
+
+          <select
+            className="select select--glass"
+            value={sort}
+            onChange={(e) =>
+              updateParams({
+                sort: e.target.value === 'latest' ? null : e.target.value,
+              })
+            }
+            aria-label="Sort by"
+          >
+            <option value="latest">{t('sortLatest')}</option>
+            <option value="rating">{t('sortRating')}</option>
+            <option value="year">{t('sortYear')}</option>
+            <option value="title">{t('sortTitle')}</option>
+          </select>
+
+          <select
+            className="select select--glass"
+            value={minRating}
+            onChange={(e) => updateParams({ rating: e.target.value || null })}
+            aria-label="Minimum rating"
+          >
+            <option value="">{t('allRatings')}</option>
+            <option value="8">★ 8.0+</option>
+            <option value="7">★ 7.0+</option>
+            <option value="6">★ 6.0+</option>
+            <option value="5">★ 5.0+</option>
+          </select>
+
+          <select
+            className="select select--glass"
+            value={year}
+            onChange={(e) => updateParams({ year: e.target.value || null })}
+            aria-label="Release year"
+          >
+            <option value="">{t('yearFilter')}: All</option>
+            {YEAR_PRESETS.map((yr) => (
+              <option key={yr} value={yr}>
+                {yr}
               </option>
             ))}
           </select>
+
+          {genres.length > 0 ? (
+            <select
+              className="select select--glass"
+              value={effectiveGenre}
+              onChange={(e) => updateParams({ genre: e.target.value || null })}
+              aria-label="Genre"
+            >
+              <option value="">{t('allGenres')}</option>
+              {genres.map((g) => (
+                <option key={g.id} value={g.slug}>
+                  {g.name}
+                  {g.count != null ? ` (${g.count})` : ''}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          {hasFilters ? (
+            <button
+              type="button"
+              className="btn btn--glass btn--sm"
+              onClick={resetAllFilters}
+            >
+              <RotateCcw size={13} /> {t('clearFilters')}
+            </button>
+          ) : null}
+        </div>
+
+        {/* Horizontal Quick Genre Pill Strip */}
+        {genres.length > 0 ? (
+          <div className="genre-strip" role="list" aria-label="Quick genres">
+            <button
+              type="button"
+              className={`genre-pill${effectiveGenre === '' ? ' is-active' : ''}`}
+              onClick={() => updateParams({ genre: null })}
+            >
+              {t('allGenres')}
+            </button>
+            {genres.map((g) => (
+              <button
+                key={g.id}
+                type="button"
+                className={`genre-pill${effectiveGenre === g.slug ? ' is-active' : ''}`}
+                onClick={() =>
+                  updateParams({ genre: g.slug === effectiveGenre ? null : g.slug })
+                }
+              >
+                <span>{g.name}</span>
+                {g.count != null ? (
+                  <span className="genre-pill__cnt">{g.count}</span>
+                ) : null}
+              </button>
+            ))}
+          </div>
         ) : null}
       </div>
 
       {loading ? (
-        <LoadingState label="Loading catalog…" />
+        <LoadingState label="Exploring catalog…" />
       ) : error ? (
         <ErrorState message={error} onRetry={() => setReloadKey((k) => k + 1)} />
       ) : items.length === 0 ? (
-        <EmptyState
-          icon={<Clapperboard size={22} />}
-          title="No matching titles"
-          message="Try clearing your search filter."
-        />
+        <div className="glass-panel">
+          <EmptyState
+            icon={<Clapperboard size={22} />}
+            title={t('noResults')}
+            message="Try clearing one of the active filters or searching a different keyword."
+            action={
+              hasFilters ? (
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={resetAllFilters}
+                >
+                  <RotateCcw size={13} /> {t('clearFilters')}
+                </button>
+              ) : undefined
+            }
+          />
+        </div>
       ) : (
         <>
-          <div className="media-grid">
-            {items.map((item) => {
-              const isMovie = item.content_type !== 'TV_SERIES';
-              return (
-                <div
-                  key={item.id}
-                  className="poster-card"
-                  onClick={() => navigate(`/media/${item.id}`)}
-                >
-                  <span className="poster-card__type">
-                    {item.has_local_file ? (
-                      <span className="badge badge--green">Instant</span>
-                    ) : isMovie ? (
-                      <span className="badge badge--blue">Stream</span>
-                    ) : (
-                      <span className="badge badge--gray">Series</span>
-                    )}
-                  </span>
-                  <Poster item={item} />
-                  <div className="poster-card__body">
-                    <div className="poster-card__title">{displayTitle(item)}</div>
-                    <div className="poster-card__meta" style={{ marginBottom: isMovie ? 8 : 0 }}>
-                      {item.year ? <span>{item.year}</span> : null}
-                      {item.imdb_rating != null ? (
-                        <span className="rating">
-                          <Star fill="currentColor" />
-                          {item.imdb_rating.toFixed(1)}
-                        </span>
-                      ) : null}
-                    </div>
-                    {isMovie ? (
-                      <div
-                        className="row"
-                        style={{ gap: 6, flexWrap: 'wrap' }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <Link
-                          to={`/watch/${item.id}`}
-                          className="btn btn--primary btn--sm"
-                          style={{ flex: 1, justifyContent: 'center' }}
-                        >
-                          <Play size={13} /> Watch
-                        </Link>
-                        <FastDownloadButton
-                          mediaId={item.id}
-                          readyFileId={item.local_file_id ?? null}
-                          size="sm"
-                          label="DL"
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
+          <div className="catalog-summary">
+            <span>
+              <strong>{total}</strong> titles available
+            </span>
+            {totalPages > 1 ? (
+              <span>
+                Page {currentPage} of {totalPages}
+              </span>
+            ) : null}
           </div>
 
-          <div className="flex flex--between mt">
-            <span className="muted">
-              {total} item{total === 1 ? '' : 's'}
-              {totalPages > 1 ? ` · page ${currentPage + 1} of ${totalPages}` : ''}
-            </span>
-            <div className="flex gap-sm">
+          <div className="media-grid">
+            {items.map((item) => (
+              <MediaCard key={item.id} item={item} eager />
+            ))}
+          </div>
+
+          {totalPages > 1 ? (
+            <div className="glass-pagination">
               <button
-                className="btn btn--sm"
-                disabled={offset === 0}
-                onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                type="button"
+                className="btn btn--glass btn--sm"
+                disabled={currentPage <= 1}
+                onClick={() => goToPage(currentPage - 1)}
               >
                 Previous
               </button>
+
+              <div className="glass-pagination__pages">
+                {Array.from({ length: Math.min(5, totalPages) }, (_, idx) => {
+                  const startPage = Math.max(
+                    1,
+                    Math.min(currentPage - 2, totalPages - 4),
+                  );
+                  const pageNum = startPage + idx;
+                  if (pageNum > totalPages) return null;
+                  return (
+                    <button
+                      key={pageNum}
+                      type="button"
+                      className={`glass-page-num${pageNum === currentPage ? ' is-active' : ''}`}
+                      onClick={() => goToPage(pageNum)}
+                    >
+                      {pageNum}
+                    </button>
+                  );
+                })}
+              </div>
+
               <button
-                className="btn btn--sm"
-                disabled={offset + PAGE_SIZE >= total}
-                onClick={() => setOffset((o) => o + PAGE_SIZE)}
+                type="button"
+                className="btn btn--glass btn--sm"
+                disabled={currentPage >= totalPages}
+                onClick={() => goToPage(currentPage + 1)}
               >
                 Next
               </button>
             </div>
-          </div>
+          ) : null}
         </>
       )}
     </div>

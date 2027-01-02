@@ -123,8 +123,9 @@ def register_core_subparsers(sub) -> None:
         ps.add_argument("--timeout", type=int, default=30)
 
     # enroll (vault-backed account enrollment)
-    penroll = sub.add_parser("enroll", help="Enroll an account into the encrypted vault")
-    penroll.add_argument("email", help="Account email/identifier")
+    penroll = sub.add_parser("enroll", help="Enroll a KhDiamond or SabayFlix account into the encrypted vault")
+    penroll.add_argument("email", help="Account email or SabayFlix username/phone")
+    penroll.add_argument("--provider", choices=["khdiamond", "sabayflix"], default="khdiamond")
     penroll.add_argument("--label", default=None)
 
     # sync (account library -> access map)
@@ -142,6 +143,24 @@ def register_core_subparsers(sub) -> None:
     lib_sub.add_parser("list", help="List tracked local media files")
     p_rec = lib_sub.add_parser("reconcile", help="Reconcile database records against disk")
     p_rec.add_argument("--checksums", action="store_true", help="Re-verify SHA-256 hashes")
+
+    # bot (download-only anonymous Telegram bot)
+    pbot = sub.add_parser("bot", help="Run the download-only Telegram cinema bot")
+    bot_sub = pbot.add_subparsers(dest="bot_action", required=True)
+    p_brun = bot_sub.add_parser("run", help="Start long-polling the Telegram download bot")
+    p_brun.add_argument(
+        "--public-url",
+        default=None,
+        help="Public web app base URL for >50MB direct MP4 links (or KHDIAMOND_PUBLIC_BASE_URL)",
+    )
+    p_brun.add_argument(
+        "--max-upload-mb",
+        type=int,
+        default=None,
+        help="Max file size in MB to upload directly into Telegram (default 49; 1950 for local Bot API)",
+    )
+    p_brun.add_argument("--poll-timeout", type=int, default=25)
+    p_brun.add_argument("--once", action="store_true", help="Poll once and exit")
 
 
 def cmd_db(args: argparse.Namespace, cfg, base_dir: Path) -> int:
@@ -440,16 +459,25 @@ def cmd_scan(args: argparse.Namespace, cfg, base_dir: Path) -> int:
 
 def cmd_enroll(args: argparse.Namespace, cfg, base_dir: Path) -> int:
     email = (args.email or "").strip()
-    if not email or "@" not in email:
-        print("ERROR: a valid email is required")
+    provider = getattr(args, "provider", "khdiamond") or "khdiamond"
+    if provider == "khdiamond" and (not email or "@" not in email):
+        print("ERROR: a valid email is required for KhDiamond")
         return 1
-    password = getpass(f"Password for {email} (not echoed): ").strip()
+    if not email:
+        print("ERROR: a valid username/email is required")
+        return 1
+    password = getpass(f"Password for {email} ({provider}, not echoed): ").strip()
     if not password:
         print("ERROR: password is required")
         return 1
     with _open_engine(base_dir, cfg) as engine:
-        account = engine.accounts.enroll_account(email, password, label=args.label)
-        print(f"Enrolled: {account.email_masked} (vault-ref={'set' if account.vault_ref else 'none'})")
+        account = engine.accounts.enroll_account(
+            email, password, provider=provider, label=args.label
+        )
+        print(
+            f"Enrolled [{account.provider}]: {account.email_masked} "
+            f"(vault-ref={'set' if account.vault_ref else 'none'})"
+        )
         return 0
 
 
@@ -494,3 +522,32 @@ def cmd_vault(args: argparse.Namespace, cfg, base_dir: Path) -> int:
                 print(f"  {kind:<18}: {count}")
             return 0
     return 1
+
+
+def cmd_bot(args: argparse.Namespace, cfg, base_dir: Path) -> int:
+    from khdiamon.interfaces.telegram import BotConfig, KhDiamondDownloadBot
+
+    if args.bot_action != "run":
+        return 1
+    try:
+        bot_cfg = BotConfig.from_env(
+            public_base_url=args.public_url,
+            max_upload_mb=args.max_upload_mb,
+            poll_timeout=args.poll_timeout,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    with _open_engine(base_dir, cfg) as engine:
+        bot = KhDiamondDownloadBot(engine, bot_cfg)
+        try:
+            if args.once:
+                bot.poll_once()
+            else:
+                bot.run_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            bot.stop()
+    return 0

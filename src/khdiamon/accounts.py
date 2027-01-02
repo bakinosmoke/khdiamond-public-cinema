@@ -14,6 +14,7 @@ No Telegram auth, no telethon sessions, no credentials copied into artifacts.
 
 from __future__ import annotations
 
+import builtins
 import configparser
 import json
 import logging
@@ -22,15 +23,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-logger = logging.getLogger("khdiamon.accounts")
-
-import builtins
-
 from khdiamon.security import (
     atomic_write_text,
     mask_email,
     secure_permissions,
 )
+
+logger = logging.getLogger("khdiamon.accounts")
 
 try:
     from khdiamon.network import _login_cached

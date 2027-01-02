@@ -141,6 +141,21 @@ class MediaRepository:
                     if item.countries
                     else json.loads(existing["countries_json"] or "[]")
                 )
+                state_rank = {
+                    MediaState.DISCOVERED.value: 0,
+                    MediaState.IN_ACCOUNT_LIBRARY.value: 1,
+                    MediaState.ACCESS_CONFIRMED.value: 2,
+                    MediaState.DOWNLOAD_READY.value: 3,
+                    MediaState.DOWNLOADED.value: 4,
+                    MediaState.FILE_VERIFIED.value: 5,
+                }
+                prev_state = str(existing["availability_state"] or MediaState.DISCOVERED.value)
+                next_state = item.availability_state.value
+                if (
+                    next_state == MediaState.DISCOVERED.value
+                    and state_rank.get(prev_state, 0) > 0
+                ):
+                    next_state = prev_state
                 conn.execute(
                     """
                     UPDATE media_items SET
@@ -184,7 +199,7 @@ class MediaRepository:
                         item.tmdb_rating,
                         item.tmdb_votes,
                         json.dumps(merged_countries, ensure_ascii=False),
-                        item.availability_state.value,
+                        next_state,
                         item.metadata_synced_at,
                         now,
                         existing_id,
@@ -405,6 +420,178 @@ class MediaRepository:
         counts["SEASONS"] = int(season_row["cnt"]) if season_row else 0
         counts["EPISODES"] = int(ep_row["cnt"]) if ep_row else 0
         return counts
+
+    @staticmethod
+    def _shared_access_clause(extra_media_ids: Sequence[str] = ()) -> tuple[str, list[object]]:
+        base_exists = (
+            "EXISTS ("
+            "SELECT 1 FROM account_media_access ama "
+            "JOIN accounts a ON a.id = ama.account_id "
+            "WHERE ama.media_item_id = m.id "
+            "AND ama.access_state IN ('in_library', 'confirmed') "
+            "AND a.enabled = 1 AND a.authorized = 1 "
+            "AND a.status NOT IN ('invalid', 'needs_reauth', 'disabled')"
+            ")"
+        )
+        clean_extra = [mid for mid in dict.fromkeys(extra_media_ids) if mid]
+        if not clean_extra:
+            return base_exists, []
+        placeholders = ",".join("?" for _ in clean_extra)
+        return f"({base_exists} OR m.id IN ({placeholders}))", list(clean_extra)
+
+    def count_shared_by_type(
+        self, *, extra_media_ids: Sequence[str] = ()
+    ) -> dict[str, int]:
+        """Count ONLY media items owned by active healthy shared accounts (or in extra_media_ids)."""
+        counts = {ct.value: 0 for ct in ContentType}
+        shared_sql, shared_params = self._shared_access_clause(extra_media_ids)
+        for row in self.db.fetchall(
+            f"SELECT m.content_type, COUNT(*) AS cnt FROM media_items m WHERE {shared_sql} GROUP BY m.content_type",
+            shared_params,
+        ):
+            counts[str(row["content_type"])] = int(row["cnt"])
+        ep_row = self.db.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM episodes e JOIN media_items m ON m.id = e.series_id WHERE {shared_sql}",
+            shared_params,
+        )
+        season_row = self.db.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM seasons s JOIN media_items m ON m.id = s.series_id WHERE {shared_sql}",
+            shared_params,
+        )
+        counts["SEASONS"] = int(season_row["cnt"]) if season_row else 0
+        counts["EPISODES"] = int(ep_row["cnt"]) if ep_row else 0
+        return counts
+
+    def count_shared_by_provider(
+        self, *, extra_media_ids: Sequence[str] = ()
+    ) -> dict[str, int]:
+        """Count visible shared/cached titles grouped by platform ('khdiamond', 'sabayflix')."""
+        counts = {"khdiamond": 0, "sabayflix": 0}
+        shared_sql, shared_params = self._shared_access_clause(extra_media_ids)
+        for row in self.db.fetchall(
+            f"SELECT m.source_site, COUNT(*) AS cnt FROM media_items m WHERE {shared_sql} GROUP BY m.source_site",
+            shared_params,
+        ):
+            site = str(row["source_site"] or "khdiamond").lower()
+            if "sabayflix" in site:
+                counts["sabayflix"] += int(row["cnt"])
+            else:
+                counts["khdiamond"] += int(row["cnt"])
+        return counts
+
+    def query_catalog_page(
+        self,
+        *,
+        content_type: ContentType | None = None,
+        query: str | None = None,
+        year: int | None = None,
+        genre_slug: str | None = None,
+        provider: str | None = None,
+        min_rating: float | None = None,
+        local_only_ids: Sequence[str] | None = None,
+        sort: str = "latest",
+        shared_only: bool = False,
+        extra_media_ids: Sequence[str] = (),
+        limit: int = 24,
+        offset: int = 0,
+    ) -> tuple[list[tuple[MediaItem, str | None, str | None]], int] | tuple[list[tuple[MediaItem, str | None]], int]:
+        """Fast 2-query catalog pagination returning ``([(MediaItem, poster_url), ...], total)``.
+
+        Eliminates N+1 ``list_artwork`` queries and avoids loading 10,000 rows per request.
+        """
+        clauses: list[str] = []
+        params: list[object] = []
+        join = ""
+        if genre_slug:
+            join = (
+                " JOIN media_genres mg ON mg.media_item_id = m.id"
+                " JOIN genres g ON g.id = mg.genre_id"
+            )
+            clauses.append("(g.slug = ? OR LOWER(g.name) = LOWER(?))")
+            params.extend([genre_slug.strip().casefold(), genre_slug.strip()])
+        if content_type is not None:
+            clauses.append("m.content_type = ?")
+            params.append(content_type.value)
+        if year is not None:
+            clauses.append("m.year = ?")
+            params.append(int(year))
+        if provider and provider.strip():
+            prov = provider.strip().lower()
+            if prov in ("sf", "sabay", "sabayflix"):
+                clauses.append("LOWER(m.source_site) LIKE '%sabayflix%'")
+            elif prov in ("kh", "khdiamond", "khdiamond.net"):
+                clauses.append("LOWER(m.source_site) NOT LIKE '%sabayflix%'")
+        if min_rating is not None and min_rating > 0:
+            clauses.append(
+                "COALESCE(m.imdb_rating, m.khdiamond_rating, m.tmdb_rating, 0) >= ?"
+            )
+            params.append(float(min_rating))
+        if local_only_ids is not None:
+            clean_local = [mid for mid in dict.fromkeys(local_only_ids) if mid]
+            if not clean_local:
+                return [], 0
+            ph = ",".join("?" for _ in clean_local)
+            clauses.append(f"m.id IN ({ph})")
+            params.extend(clean_local)
+        if query:
+            like = f"%{query.strip()}%"
+            clauses.append(
+                "(COALESCE(m.title_khmer,'') LIKE ? OR COALESCE(m.title_english,'') LIKE ?"
+                " OR COALESCE(m.title_original,'') LIKE ? OR m.source_id LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        if shared_only:
+            sh_clause, sh_params = self._shared_access_clause(extra_media_ids)
+            clauses.append(sh_clause)
+            params.extend(sh_params)
+
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cnt_row = self.db.fetchone(
+            f"SELECT COUNT(DISTINCT m.id) AS total FROM media_items m{join}{where}",
+            params,
+        )
+        total = int(cnt_row["total"]) if cnt_row else 0
+        if total == 0:
+            return [], 0
+
+        sort_key = (sort or "latest").strip().lower()
+        if sort_key in ("rating", "top", "highest_rated"):
+            order_sql = (
+                "COALESCE(m.imdb_rating, m.khdiamond_rating, m.tmdb_rating, 0) DESC, "
+                "COALESCE(m.year, 0) DESC, m.updated_at DESC, m.id ASC"
+            )
+        elif sort_key in ("year", "newest"):
+            order_sql = "COALESCE(m.year, 0) DESC, m.updated_at DESC, m.id ASC"
+        elif sort_key in ("title", "az"):
+            order_sql = (
+                "COALESCE(NULLIF(m.title_khmer,''), NULLIF(m.title_english,''), "
+                "NULLIF(m.title_original,''), m.id) COLLATE NOCASE ASC, m.id ASC"
+            )
+        else:
+            order_sql = "m.updated_at DESC, m.id ASC"
+
+        page_sql = (
+            "SELECT DISTINCT m.*, "
+            "(SELECT art.remote_url FROM artwork art "
+            " WHERE art.media_item_id = m.id AND art.kind = 'poster' AND art.remote_url IS NOT NULL "
+            " ORDER BY CASE WHEN LOWER(art.remote_url) LIKE '%resized_%' THEN 0 ELSE 1 END, "
+            " art.created_at ASC LIMIT 1) AS _poster_url, "
+            "(SELECT art.remote_url FROM artwork art "
+            " WHERE art.media_item_id = m.id AND art.kind = 'backdrop' AND art.remote_url IS NOT NULL "
+            " ORDER BY art.created_at ASC LIMIT 1) AS _backdrop_url "
+            f"FROM media_items m{join}{where} "
+            f"ORDER BY {order_sql} LIMIT ? OFFSET ?"
+        )
+        page_rows = self.db.fetchall(
+            page_sql, [*params, max(1, min(int(limit), 500)), max(0, int(offset))]
+        )
+        results: list[tuple[MediaItem, str | None]] = []
+        for r in page_rows:
+            item = _row_to_media_item(r)
+            # Attach transient backdrop_url onto item for rich hero/landscape cards while keeping 2-tuple return
+            object.__setattr__(item, "_backdrop_url", r["_backdrop_url"])
+            results.append((item, r["_poster_url"]))
+        return results, total
 
     def delete_media_item(self, media_id: str) -> bool:
         with self.db.transaction() as conn:
@@ -862,6 +1049,56 @@ class MediaRepository:
                 (media_item_id,),
             )
         return [Genre(id=str(r["id"]), slug=str(r["slug"]), name=str(r["name"])) for r in rows]
+
+    def list_filtered_genres(
+        self,
+        *,
+        content_type: ContentType | None = None,
+        provider: str | None = None,
+        local_only_ids: Sequence[str] | None = None,
+        shared_only: bool = False,
+        extra_media_ids: Sequence[str] = (),
+    ) -> list[tuple[Genre, int]]:
+        """List only genres that have >= 1 matching media items under the active filters."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if content_type is not None:
+            clauses.append("m.content_type = ?")
+            params.append(content_type.value)
+        if provider and provider.strip():
+            prov = provider.strip().lower()
+            if prov in ("sf", "sabay", "sabayflix"):
+                clauses.append("LOWER(m.source_site) LIKE '%sabayflix%'")
+            elif prov in ("kh", "khdiamond", "khdiamond.net"):
+                clauses.append("LOWER(m.source_site) NOT LIKE '%sabayflix%'")
+        if local_only_ids is not None:
+            clean_local = [mid for mid in dict.fromkeys(local_only_ids) if mid]
+            if not clean_local:
+                return []
+            ph = ",".join("?" for _ in clean_local)
+            clauses.append(f"m.id IN ({ph})")
+            params.extend(clean_local)
+        if shared_only:
+            sh_clause, sh_params = self._shared_access_clause(extra_media_ids)
+            clauses.append(sh_clause)
+            params.extend(sh_params)
+
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT g.id, g.slug, g.name, COUNT(DISTINCT m.id) AS cnt "
+            "FROM genres g "
+            "JOIN media_genres mg ON mg.genre_id = g.id "
+            "JOIN media_items m ON m.id = mg.media_item_id"
+            f"{where} "
+            "GROUP BY g.id, g.slug, g.name "
+            "HAVING COUNT(DISTINCT m.id) > 0 "
+            "ORDER BY cnt DESC, g.name ASC"
+        )
+        rows = self.db.fetchall(sql, params)
+        return [
+            (Genre(id=str(r["id"]), slug=str(r["slug"]), name=str(r["name"])), int(r["cnt"]))
+            for r in rows
+        ]
 
     def upsert_source_record(self, rec: SourceRecord) -> SourceRecord:
         now = utc_now()

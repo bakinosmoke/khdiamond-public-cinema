@@ -19,6 +19,10 @@ export interface PublicSummaryResponse {
   episodes: number;
   playable_files: number;
   total_library_bytes: number;
+  by_provider?: {
+    khdiamond: number;
+    sabayflix: number;
+  };
   shared_accounts_enabled: number;
   shared_accounts_valid: number;
 }
@@ -26,6 +30,7 @@ export interface PublicSummaryResponse {
 export interface MediaItem {
   id: string;
   content_type: string;
+  source_site?: string;
   source_id: string;
   canonical_url: string;
   title_khmer: string | null;
@@ -44,6 +49,7 @@ export interface MediaItem {
   can_stream?: boolean;
   synopsis_khmer?: string | null;
   synopsis_english?: string | null;
+  countries?: string[];
   release_date?: string | null;
   backdrop_url?: string | null;
 }
@@ -85,6 +91,7 @@ export interface Genre {
   id: string;
   slug: string;
   name: string;
+  count?: number;
 }
 
 export interface MovieInfo {
@@ -200,6 +207,8 @@ export interface PlaybackInfoResponse {
   local_files: PlaybackLocalSource[];
   can_live_stream: boolean;
   live_hls_url: string | null;
+  available_qualities?: string[];
+  resolved_quality?: string | null;
   active_job: PlaybackActiveJob | null;
 }
 
@@ -232,8 +241,16 @@ export interface PublicJobProgress {
   error: string | null;
 }
 
+export interface AccountSyncSummary {
+  synced: boolean;
+  synced_items: number;
+  access_mappings: number;
+  error: string | null;
+}
+
 export interface Account {
   id: string;
+  provider?: string;
   label: string | null;
   email_masked: string;
   enabled: boolean;
@@ -245,6 +262,7 @@ export interface Account {
   last_login_at: string | null;
   last_library_sync_at: string | null;
   last_error: string | null;
+  sync?: AccountSyncSummary;
 }
 
 export interface LibraryStats {

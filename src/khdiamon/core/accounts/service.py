@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -13,12 +14,12 @@ from khdiamon.core.models import (
     AccountSessionMetadata,
     AccountStatus,
     SessionStatus,
-    hash_identifier,
     utc_now,
 )
-from khdiamon.storage.repositories import AccountRepository, DownloadJobRepository
-import contextlib
+from khdiamon.core.models.account import normalize_provider, provider_identifier_hash
 from khdiamon.network import login
+from khdiamon.providers.sabayflix import sabayflix_login_verify
+from khdiamon.storage.repositories import AccountRepository, DownloadJobRepository
 
 
 class AccountService:
@@ -37,25 +38,33 @@ class AccountService:
         email: str,
         password: str,
         *,
+        provider: str = "khdiamond",
         label: str | None = None,
         enabled: bool = True,
         authorized: bool = True,
         max_concurrency: int = 1,
     ) -> Account:
-        """Register an account and store its credential in the encrypted vault."""
+        """Register an account (KhDiamond or SabayFlix) and store its credential in the encrypted vault."""
+        prov = normalize_provider(provider)
         email = (email or "").strip()
-        if not email or "@" not in email:
-            raise ValueError("a valid account identifier (email) is required")
+        if prov == "khdiamond":
+            if not email or "@" not in email:
+                raise ValueError("a valid account identifier (email) is required")
+        else:
+            if not email or len(email) < 3:
+                raise ValueError("a valid SabayFlix username, phone, or email is required")
         if not password:
             raise ValueError("a password is required to enroll an account")
-        if self.account_repo.is_blocked(hash_identifier(email)):
+        ident_hash = provider_identifier_hash(email, prov)
+        if self.account_repo.is_blocked(ident_hash):
             raise ValueError(
                 "this account is permanently blocked and cannot be re-enrolled; "
                 "contact the operator to unblock it"
             )
-        vault_ref = f"acct:{hash_identifier(email)}"
+        vault_ref = f"acct:{ident_hash}"
         account = self.register_account(
             email,
+            provider=prov,
             label=label,
             vault_ref=vault_ref,
             enabled=enabled,
@@ -70,11 +79,13 @@ class AccountService:
         self,
         entries: Sequence[tuple[str, str, str | None]],
         *,
+        provider: str = "khdiamond",
         enabled: bool = True,
         authorized: bool = True,
         max_concurrency: int = 1,
     ) -> tuple[list[Account], list[str]]:
         """Enroll many ``(email, password, label)`` accounts with one batched vault write."""
+        prov = normalize_provider(provider)
         enrolled: list[Account] = []
         errors: list[str] = []
         vault_items: list[tuple[str, str, str]] = []
@@ -82,18 +93,23 @@ class AccountService:
             email = (raw_email or "").strip()
             password = raw_pw or ""
             label = raw_label.strip() if raw_label and raw_label.strip() else None
-            if not email or "@" not in email:
+            if prov == "khdiamond" and (not email or "@" not in email):
                 errors.append(f"line {idx}: invalid email identifier")
+                continue
+            if prov != "khdiamond" and len(email) < 3:
+                errors.append(f"line {idx}: invalid username/email identifier")
                 continue
             if not password:
                 errors.append(f"line {idx}: password is required")
                 continue
-            if self.account_repo.is_blocked(hash_identifier(email)):
+            ident_hash = provider_identifier_hash(email, prov)
+            if self.account_repo.is_blocked(ident_hash):
                 errors.append(f"line {idx}: account is permanently blocked")
                 continue
-            vault_ref = f"acct:{hash_identifier(email)}"
+            vault_ref = f"acct:{ident_hash}"
             account = self.register_account(
                 email,
+                provider=prov,
                 label=label,
                 vault_ref=vault_ref,
                 enabled=enabled,
@@ -110,17 +126,23 @@ class AccountService:
         self,
         email: str,
         *,
+        provider: str = "khdiamond",
         label: str | None = None,
         vault_ref: str | None = None,
         enabled: bool = True,
         authorized: bool = True,
         max_concurrency: int = 1,
     ) -> Account:
+        prov = normalize_provider(provider)
         email = (email or "").strip()
-        if not email or "@" not in email:
-            raise ValueError("a valid account identifier (email) is required")
+        if prov == "khdiamond":
+            if not email or "@" not in email:
+                raise ValueError("a valid account identifier (email) is required")
+        elif len(email) < 3:
+            raise ValueError("a valid account identifier is required")
         account = Account.from_identifier(
             email,
+            provider=prov,
             label=label,
             vault_ref=vault_ref,
             enabled=enabled,
@@ -210,7 +232,10 @@ class AccountService:
                 self.account_repo.set_enabled(acc.id, False)
                 continue
             try:
-                ok = login(email, pw, timeout=30)
+                if getattr(acc, "provider", "khdiamond") == "sabayflix":
+                    ok = sabayflix_login_verify(email, pw, timeout=20)
+                else:
+                    ok = login(email, pw, timeout=30)
             except Exception:
                 results[key] = "error"
                 self.account_repo.record_auth_result(

@@ -204,7 +204,7 @@ class TestOgImage:
 class TestEmbedUrl:
     def test_get_embed_url(self, configured_mgr):
         import khdiamon.network as net
-        s = configured_mgr.active() and net._build_session()
+        configured_mgr.active() and net._build_session()
         # uses real stub once network stubbed; here just import path check
         assert _get_embed_url.__name__
 

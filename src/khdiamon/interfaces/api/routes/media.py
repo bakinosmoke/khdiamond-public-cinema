@@ -7,7 +7,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from khdiamon.interfaces.api.auth import require_auth
+from khdiamon.interfaces.api.artwork_cache import pick_best_poster_url
+from khdiamon.interfaces.api.auth import optional_admin_check, require_auth
 from khdiamon.interfaces.api.deps import get_engine
 from khdiamon.interfaces.api.routes.streaming import resolve_local_media_file_path
 
@@ -18,24 +19,25 @@ class FetchMetadataRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2048)
 
 
-def _serialize_detail_bundle(engine, bundle) -> dict[str, Any]:
+def _serialize_detail_bundle(engine, bundle, *, unlocked: bool = False) -> dict[str, Any]:
     m = bundle.media
-    poster_url = None
+    poster_url = pick_best_poster_url(bundle.artwork)
     backdrop_url = None
     for art in bundle.artwork:
-        if art.kind == "poster" and poster_url is None:
-            poster_url = art.remote_url
-        elif art.kind == "backdrop" and backdrop_url is None:
+        if art.kind == "backdrop" and backdrop_url is None:
             backdrop_url = art.remote_url
 
     local_files = engine.library.list_files(media_item_id=m.id)
 
+    site_raw = str(getattr(m, "source_site", "khdiamond") or "khdiamond").lower()
+    provider_slug = "sabayflix" if "sabayflix" in site_raw else "khdiamond"
     return {
         "media": {
             "id": m.id,
             "content_type": getattr(m.content_type, "value", str(m.content_type)),
-            "source_id": m.source_id,
-            "canonical_url": m.canonical_url,
+            "source_site": provider_slug,
+            "source_id": m.source_id if unlocked else "",
+            "canonical_url": m.canonical_url if unlocked else "",
             "title_khmer": m.title_khmer,
             "title_english": m.title_english,
             "title_original": m.title_original,
@@ -99,7 +101,7 @@ def _serialize_detail_bundle(engine, bundle) -> dict[str, Any]:
                 "runtime_minutes": ep.runtime_minutes,
                 "release_date": ep.release_date,
                 "thumbnail_url": ep.thumbnail_url,
-                "canonical_url": ep.canonical_url,
+                "canonical_url": ep.canonical_url if unlocked else None,
             }
             for ep in bundle.episodes
         ],
@@ -129,8 +131,8 @@ def _serialize_detail_bundle(engine, bundle) -> dict[str, Any]:
             {
                 "id": a.id,
                 "kind": a.kind,
-                "remote_url": a.remote_url,
-                "local_path": a.local_path,
+                "remote_url": a.remote_url if unlocked else "",
+                "local_path": a.local_path if unlocked else None,
                 "alt_text": a.alt_text,
                 "width": a.width,
                 "height": a.height,
@@ -142,7 +144,7 @@ def _serialize_detail_bundle(engine, bundle) -> dict[str, Any]:
                 "id": lf.id,
                 "media_item_id": lf.media_item_id,
                 "episode_id": lf.episode_id,
-                "file_path": lf.file_path,
+                "file_path": lf.file_path if unlocked else "",
                 "file_size_bytes": lf.file_size_bytes,
                 "quality": lf.quality,
                 "verification_status": getattr(
@@ -160,12 +162,80 @@ def _serialize_detail_bundle(engine, bundle) -> dict[str, Any]:
     }
 
 
+def _is_live_cffi() -> bool:
+    try:
+        import curl_cffi
+
+        return getattr(curl_cffi, "__version__", "") != "1.0-stub"
+    except Exception:
+        return False
+
+
 @router.get("/media/{media_id:path}")
-def get_media(media_id: str, engine=Depends(get_engine)) -> dict[str, Any]:
+def get_media(
+    media_id: str,
+    unlocked: bool = Depends(optional_admin_check),
+    engine=Depends(get_engine),
+) -> dict[str, Any]:
     bundle = engine.media.get_detail(media_id)
     if bundle is None:
         raise HTTPException(status_code=404, detail="Media not found")
-    return _serialize_detail_bundle(engine, bundle)
+
+    # Lazy auto-enrich episodes for TV Series that don't have episodes in SQLite yet
+    m_type = getattr(bundle.media.content_type, "value", str(bundle.media.content_type))
+    site_raw = str(getattr(bundle.media, "source_site", "") or "").lower()
+    if m_type == "TV_SERIES" and len(bundle.episodes) == 0:
+        if "sabayflix" in site_raw and bundle.media.source_id:
+            try:
+                from khdiamon.core.accounts.library_sync import ingest_sabayflix_series_detail
+                from khdiamon.providers.sabayflix import SabayFlixClient
+
+                for acct in engine.accounts.list_accounts(only_enabled=True):
+                    if not acct.authorized or getattr(acct, "provider", "") != "sabayflix":
+                        continue
+                    creds = (
+                        engine.vault.get_credentials(acct.vault_ref)
+                        if (engine.vault is not None and acct.vault_ref)
+                        else None
+                    )
+                    if not creds or not creds[0] or not creds[1]:
+                        continue
+                    with SabayFlixClient(timeout=15) as sf_client:
+                        token = sf_client.login(creds[0], creds[1])
+                        det_obj = sf_client.get_film_detail(token, bundle.media.source_id)
+                    if isinstance(det_obj, dict):
+                        ingest_sabayflix_series_detail(
+                            engine.media_repo,
+                            engine.access,
+                            bundle.media,
+                            det_obj,
+                            account_id=acct.id,
+                        )
+                        refreshed = engine.media.get_detail(bundle.media.id)
+                        if refreshed is not None:
+                            bundle = refreshed
+                    break
+            except Exception:  # noqa: BLE001 — fail open with existing bundle if offline
+                pass
+        elif bundle.media.canonical_url and _is_live_cffi():
+            try:
+                from khdiamon.providers.khdiamond.client import KhDiamondMetadataClient
+
+                pool_sess = None
+                for acct in engine.accounts.list_accounts(only_enabled=True):
+                    if acct.authorized and getattr(acct, "provider", "khdiamond") != "sabayflix":
+                        try:
+                            pool_sess = engine.session_pool.get_session(acct, account_id=acct.id)
+                            break
+                        except Exception:
+                            continue
+                client = KhDiamondMetadataClient(timeout=20, session=pool_sess)
+                payload = client.fetch_and_parse(bundle.media.canonical_url)
+                bundle = engine.metadata.ingest_payload(payload)
+            except Exception:  # noqa: BLE001 — fail open with existing bundle if offline
+                pass
+
+    return _serialize_detail_bundle(engine, bundle, unlocked=unlocked)
 
 
 @router.post("/metadata/fetch")
@@ -182,4 +252,4 @@ def fetch_metadata(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return _serialize_detail_bundle(engine, bundle)
+    return _serialize_detail_bundle(engine, bundle, unlocked=True)

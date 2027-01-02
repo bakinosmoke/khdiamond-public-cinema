@@ -37,7 +37,7 @@ def _resolve_base_dir(package_file: str | Path | None = None) -> Path:
 try:
     __version__ = version("khdiamon")
 except PackageNotFoundError:
-    __version__ = "0.2.0"
+    __version__ = "2.0.0"
 
 BASE_DIR = _resolve_base_dir()
 

@@ -19,16 +19,19 @@ export function EmptyState({
   icon,
   title,
   message,
+  action,
 }: {
   icon?: ReactNode;
   title: string;
   message?: string;
+  action?: ReactNode;
 }) {
   return (
     <div className="empty-state">
       <div className="state-icon">{icon ?? <Inbox size={22} />}</div>
       <h2>{title}</h2>
       {message ? <p>{message}</p> : null}
+      {action ? <div style={{ marginTop: 12 }}>{action}</div> : null}
     </div>
   );
 }

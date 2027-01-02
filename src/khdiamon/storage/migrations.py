@@ -12,7 +12,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from pathlib import Path
 
 from khdiamon.catalog import canonical_movie_url
@@ -397,11 +397,17 @@ _MIGRATION_0004_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_blocked_accounts_blocked_at ON blocked_accounts(blocked_at)",
 )
 
+_MIGRATION_0005_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE accounts ADD COLUMN provider TEXT NOT NULL DEFAULT 'khdiamond'",
+    "CREATE INDEX IF NOT EXISTS idx_accounts_provider ON accounts(provider, enabled, status)",
+)
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001", "initial_catalog_and_media", _MIGRATION_0001_STATEMENTS),
     Migration("0002", "accounts_sessions_and_access", _MIGRATION_0002_STATEMENTS),
     Migration("0003", "queue_files_and_settings", _MIGRATION_0003_STATEMENTS),
     Migration("0004", "blocked_accounts_denylist", _MIGRATION_0004_STATEMENTS),
+    Migration("0005", "account_provider_multi_platform", _MIGRATION_0005_STATEMENTS),
 )
 
 _SCHEMA_MIGRATIONS_SQL = """

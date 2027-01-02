@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from khdiamon.core.models import ContentType
-from khdiamon.interfaces.api.auth import require_auth
+from khdiamon.interfaces.api.artwork_cache import pick_best_poster_url
+from khdiamon.interfaces.api.auth import optional_admin_check, require_auth
 from khdiamon.interfaces.api.deps import get_engine
-from khdiamon.interfaces.api.routes.streaming import resolve_local_media_file_path
+from khdiamon.interfaces.api.routes.streaming import get_on_disk_files_snapshot
 
 router = APIRouter(tags=["catalog"])
 
@@ -22,18 +23,16 @@ class ScanRequest(BaseModel):
 
 
 def _poster_for_media(engine, media_id: str) -> str | None:
-    for art in engine.media_repo.list_artwork(media_id):
-        if art.kind == "poster" and art.remote_url:
-            return art.remote_url
-    return None
+    return pick_best_poster_url(engine.media_repo.list_artwork(media_id))
 
 
 def _media_item_summary(
-    engine,
     item,
     *,
+    poster_url: str | None = None,
     local_file_by_media: dict[str, str] | None = None,
     has_pool_accounts: bool = False,
+    unlocked: bool = False,
 ) -> dict[str, Any]:
     file_id = (
         local_file_by_media.get(item.id)
@@ -41,14 +40,21 @@ def _media_item_summary(
         else None
     )
     avail = getattr(item.availability_state, "value", str(item.availability_state))
+    backdrop_url = getattr(item, "_backdrop_url", None)
+    site_raw = str(getattr(item, "source_site", "khdiamond") or "khdiamond").lower()
+    provider_slug = "sabayflix" if "sabayflix" in site_raw else "khdiamond"
     return {
         "id": item.id,
         "content_type": getattr(item.content_type, "value", str(item.content_type)),
+        "source_site": provider_slug,
         "source_id": item.source_id,
-        "canonical_url": item.canonical_url,
+        "canonical_url": item.canonical_url if unlocked else "",
         "title_khmer": item.title_khmer,
         "title_english": item.title_english,
         "title_original": item.title_original,
+        "synopsis_khmer": item.synopsis_khmer,
+        "synopsis_english": item.synopsis_english,
+        "countries": list(getattr(item, "countries", ()) or ()),
         "year": item.year,
         "age_rating": item.age_rating,
         "khdiamond_rating": item.khdiamond_rating,
@@ -56,7 +62,8 @@ def _media_item_summary(
         "tmdb_rating": item.tmdb_rating,
         "availability_state": avail,
         "metadata_synced_at": item.metadata_synced_at,
-        "poster_url": _poster_for_media(engine, item.id),
+        "poster_url": poster_url,
+        "backdrop_url": backdrop_url,
         "has_local_file": file_id is not None,
         "local_file_id": file_id,
         "can_stream": bool(
@@ -104,7 +111,34 @@ def _parse_content_type(raw: str | None) -> ContentType | None:
 
 
 @router.get("/genres")
-def list_genres(engine=Depends(get_engine)) -> dict[str, Any]:
+def list_genres(
+    type: str | None = Query(default=None),
+    provider: str | None = Query(default=None),
+    local_only: bool = Query(default=False),
+    active_only: bool = Query(default=False),
+    shared_only: bool | None = Query(default=None),
+    unlocked: bool = Depends(optional_admin_check),
+    engine=Depends(get_engine),
+) -> dict[str, Any]:
+    if type or provider or local_only or active_only or shared_only is not None:
+        content_type = _parse_content_type(type)
+        effective_shared = (not unlocked) if shared_only is None else bool(shared_only)
+        disk_snap = get_on_disk_files_snapshot(engine)
+        local_ids = tuple(disk_snap["by_media"].keys())
+        pairs = engine.media_repo.list_filtered_genres(
+            content_type=content_type,
+            provider=provider,
+            local_only_ids=local_ids if local_only else None,
+            shared_only=effective_shared,
+            extra_media_ids=local_ids,
+        )
+        return {
+            "genres": [
+                {"id": g.id, "slug": g.slug, "name": g.name, "count": cnt}
+                for g, cnt in pairs
+            ]
+        }
+
     genres = engine.media.list_genres()
     return {
         "genres": [
@@ -115,8 +149,19 @@ def list_genres(engine=Depends(get_engine)) -> dict[str, Any]:
 
 
 @router.get("/catalog/stats")
-def catalog_stats(engine=Depends(get_engine)) -> dict[str, int]:
-    raw = engine.media.counts()
+def catalog_stats(
+    shared_only: bool | None = Query(default=None),
+    unlocked: bool = Depends(optional_admin_check),
+    engine=Depends(get_engine),
+) -> dict[str, int]:
+    effective_shared = (not unlocked) if shared_only is None else bool(shared_only)
+    if effective_shared:
+        disk_snap = get_on_disk_files_snapshot(engine)
+        raw = engine.media_repo.count_shared_by_type(
+            extra_media_ids=tuple(disk_snap["by_media"].keys())
+        )
+    else:
+        raw = engine.media.counts()
     return {
         "MOVIE": int(raw.get("MOVIE", 0)),
         "TV_SERIES": int(raw.get("TV_SERIES", 0)),
@@ -130,6 +175,7 @@ def catalog_stats(engine=Depends(get_engine)) -> dict[str, int]:
 @router.get("/catalog/scans")
 def catalog_scans(
     limit: int = Query(default=20, ge=1, le=200),
+    _auth: str = Depends(require_auth),
     engine=Depends(get_engine),
 ) -> dict[str, Any]:
     scans = engine.catalog.recent_scans(limit=limit)
@@ -143,41 +189,70 @@ def list_catalog(
     q: str | None = Query(default=None),
     year: int | None = Query(default=None),
     genre: str | None = Query(default=None),
+    provider: str | None = Query(default=None),
+    min_rating: float | None = Query(default=None, ge=0, le=10),
+    sort: str = Query(default="latest"),
+    local_only: bool = Query(default=False),
+    shared_only: bool | None = Query(default=None),
     limit: int = Query(default=24, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    unlocked: bool = Depends(optional_admin_check),
     engine=Depends(get_engine),
 ) -> dict[str, Any]:
     content_type = _parse_content_type(type)
     search_query = query if query is not None else q
-    # Fetch total count accurately across the same filter without truncating at limit
-    all_matching = engine.media.list_media(
+    # Public viewers ALWAYS see only titles owned by active shared accounts (or cached on disk).
+    # Admin callers can pass shared_only=true/false explicitly.
+    effective_shared = (not unlocked) if shared_only is None else bool(shared_only)
+
+    disk_snap = get_on_disk_files_snapshot(engine)
+    local_file_by_media: dict[str, str] = disk_snap["by_media"]
+
+    page_pairs, total = engine.media_repo.query_catalog_page(
         content_type=content_type,
         query=search_query,
         year=year,
         genre_slug=genre,
-        limit=10_000,
-        offset=0,
+        provider=provider,
+        min_rating=min_rating,
+        local_only_ids=tuple(local_file_by_media.keys()) if local_only else None,
+        sort=sort,
+        shared_only=effective_shared,
+        extra_media_ids=tuple(local_file_by_media.keys()),
+        limit=limit,
+        offset=offset,
     )
-    total = len(all_matching)
-    page_items = all_matching[offset : offset + limit]
 
-    local_file_by_media: dict[str, str] = {}
-    for mf in engine.library.list_files():
-        if mf.episode_id is None and mf.media_item_id not in local_file_by_media:
-            if resolve_local_media_file_path(mf, engine.library_root) is not None:
-                local_file_by_media[mf.media_item_id] = mf.id
-
-    has_pool = len(engine.accounts.list_accounts(only_enabled=True)) > 0
+    healthy_accounts = [
+        a
+        for a in engine.accounts.list_accounts(only_enabled=True)
+        if a.authorized
+        and getattr(a.status, "value", str(a.status))
+        not in ("invalid", "needs_reauth", "disabled")
+    ]
+    has_kh_pool = any(
+        (getattr(a, "provider", "khdiamond") or "khdiamond").lower() != "sabayflix"
+        for a in healthy_accounts
+    )
+    has_sf_pool = any(
+        (getattr(a, "provider", "khdiamond") or "khdiamond").lower() == "sabayflix"
+        for a in healthy_accounts
+    )
 
     return {
         "items": [
             _media_item_summary(
-                engine,
                 item,
+                poster_url=poster_url,
                 local_file_by_media=local_file_by_media,
-                has_pool_accounts=has_pool,
+                has_pool_accounts=(
+                    has_sf_pool
+                    if "sabayflix" in str(getattr(item, "source_site", "") or "").lower()
+                    else has_kh_pool
+                ),
+                unlocked=unlocked,
             )
-            for item in page_items
+            for item, poster_url in page_pairs
         ],
         "total": total,
         "limit": limit,

@@ -139,7 +139,7 @@ class TestAccount:
 
 class TestAccountManager:
     def test_add_and_list(self, accounts_mgr):
-        acc = accounts_mgr.add("a@x.com", "pw")
+        accounts_mgr.add("a@x.com", "pw")
         assert len(accounts_mgr.list()) == 1
         assert accounts_mgr.active().email == "a@x.com"
         assert accounts_mgr.remove("a@x.com") is None

@@ -7,9 +7,9 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from khdiamon import BASE_DIR, __version__
@@ -18,7 +18,6 @@ from khdiamon.interfaces.api.auth import require_auth
 from khdiamon.interfaces.api.deps import init_runtime, shutdown_runtime
 from khdiamon.interfaces.api.routes import (
     accounts,
-    auth as auth_routes,
     catalog,
     diagnostics,
     health,
@@ -28,6 +27,7 @@ from khdiamon.interfaces.api.routes import (
     queue,
     streaming,
 )
+from khdiamon.interfaces.api.routes import auth as auth_routes
 
 logger = logging.getLogger("khdiamon.interfaces.api.app")
 
@@ -119,11 +119,39 @@ def create_app(
         finally:
             shutdown_runtime()
 
+    enable_docs = _env_truthy("KHDIAMOND_ENABLE_API_DOCS", default=False)
     app = FastAPI(
         title="KhDiamond Premium vNext",
         version=__version__,
         lifespan=lifespan,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
     )
+
+    @app.middleware("http")
+    async def security_and_anonymity_headers(request: Request, call_next):
+        try:
+            response = await call_next(request)
+        except Exception:  # noqa: BLE001
+            logger.exception("unhandled request error on %s", request.url.path)
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "Internal server error"},
+            )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+        )
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
+        if "server" in response.headers:
+            del response.headers["server"]
+        if "x-powered-by" in response.headers:
+            del response.headers["x-powered-by"]
+        return response
 
     cors_origins_env = os.environ.get("KHDIAMOND_CORS_ORIGINS", "").strip()
     if cors_origins_env:
@@ -153,9 +181,18 @@ def create_app(
         allow_origins=allow_origins,
         allow_origin_regex=allow_origin_regex,
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["Content-Range", "Accept-Ranges", "Content-Disposition", "Content-Length"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Range", "If-None-Match"],
+        expose_headers=[
+            "Content-Range",
+            "Accept-Ranges",
+            "Content-Disposition",
+            "Content-Length",
+            "ETag",
+            "X-KhDiamond-Resolved-Quality",
+            "X-KhDiamond-Available-Qualities",
+            "X-KhDiamond-Stream-Cache",
+        ],
     )
 
     # Unauthenticated health endpoint at both /health (contract) and /api/v1/health (compat)
@@ -188,9 +225,11 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+        _html_headers = {"Cache-Control": "no-cache, must-revalidate"}
+
         @app.get("/", include_in_schema=False)
         def spa_root():
-            return FileResponse(dist_dir / "index.html")
+            return FileResponse(dist_dir / "index.html", headers=_html_headers)
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str):
@@ -204,8 +243,13 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=404, detail="Not found") from exc
             if candidate_file.is_file():
-                return FileResponse(candidate_file)
-            return FileResponse(dist_dir / "index.html")
+                hdrs = (
+                    _html_headers
+                    if candidate_file.name == "index.html"
+                    else {"Cache-Control": "public, max-age=86400"}
+                )
+                return FileResponse(candidate_file, headers=hdrs)
+            return FileResponse(dist_dir / "index.html", headers=_html_headers)
     else:
 
         @app.get("/")

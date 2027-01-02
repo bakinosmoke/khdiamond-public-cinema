@@ -23,8 +23,11 @@ from khdiamon.storage.database import Database
 
 
 def _row_to_account(row) -> Account:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    provider = str(row["provider"]) if "provider" in keys and row["provider"] else "khdiamond"
     return Account(
         id=str(row["id"]),
+        provider=provider,
         label=row["label"],
         email_masked=str(row["email_masked"]),
         email_hash=str(row["email_hash"]),
@@ -135,6 +138,7 @@ class AccountRepository:
                 conn.execute(
                     """
                     UPDATE accounts SET
+                        provider = ?,
                         label = COALESCE(?, label),
                         email_masked = ?,
                         vault_ref = COALESCE(?, vault_ref),
@@ -151,6 +155,7 @@ class AccountRepository:
                     WHERE id = ?
                     """,
                     (
+                        account.provider or "khdiamond",
                         account.label,
                         account.email_masked,
                         account.vault_ref,
@@ -172,14 +177,15 @@ class AccountRepository:
                 conn.execute(
                     """
                     INSERT INTO accounts (
-                        id, label, email_masked, email_hash, vault_ref,
+                        id, provider, label, email_masked, email_hash, vault_ref,
                         enabled, authorized, status, max_concurrency,
                         consecutive_failures, total_auths, last_login_at,
                         last_library_sync_at, last_error, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         aid,
+                        account.provider or "khdiamond",
                         account.label,
                         account.email_masked,
                         account.email_hash,

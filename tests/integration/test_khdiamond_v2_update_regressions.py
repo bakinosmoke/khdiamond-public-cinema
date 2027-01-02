@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -281,3 +280,288 @@ def test_trailer_only_unpurchased_page_and_worker_account_pool_rotation(tmp_path
             r_seg = client.get(seg_url)
             assert r_seg.status_code == 200
             assert len(r_seg.content) == 376
+
+
+def test_shared_only_catalog_and_public_summary_exclude_unowned_or_dead_account_media(
+    tmp_path: Path,
+):
+    """Public viewers and shared_only=true queries must ONLY show movies/series
+    owned by enabled healthy shared accounts (or cached locally on disk)."""
+    from khdiamon.core.models import AccessState, Artwork, MediaItem, MediaState
+
+    with CoreEngine(db_path=tmp_path / "shared.db", library_root=tmp_path / "lib") as engine:
+        good_acct = engine.accounts.enroll_account("good@example.com", "pw1", label="Good")
+        engine.accounts.record_auth_outcome(good_acct.id, status=AccountStatus.VALID)
+
+        dead_acct = engine.accounts.enroll_account("dead@example.com", "pw2", label="Dead")
+        engine.accounts.record_auth_outcome(dead_acct.id, status=AccountStatus.NEEDS_REAUTH)
+
+        disabled_acct = engine.accounts.enroll_account(
+            "off@example.com", "pw3", label="Off", enabled=False
+        )
+        engine.accounts.record_auth_outcome(disabled_acct.id, status=AccountStatus.VALID)
+
+        # 1. Shared active movie (SHOULD show)
+        m_shared, _ = engine.media_repo.upsert_media_item(
+            MediaItem(
+                content_type=ContentType.MOVIE,
+                source_site="khdiamond.net",
+                source_id="shared-movie",
+                canonical_url="https://khdiamond.net/movies/shared-movie/",
+                title_khmer="រឿងរួម",
+                title_english="Shared Active Movie",
+                year=2026,
+                availability_state=MediaState.IN_ACCOUNT_LIBRARY,
+            )
+        )
+        engine.media_repo.upsert_artwork(
+            Artwork(
+                media_item_id=m_shared.id,
+                kind="poster",
+                remote_url="https://image.tmdb.org/t/p/w780/shared.jpg",
+            )
+        )
+        engine.access.record_access(
+            good_acct.id, m_shared.id, access_state=AccessState.IN_LIBRARY
+        )
+
+        # 2. Unpurchased discovered movie (MUST NOT show in public/shared view)
+        engine.media_repo.upsert_media_item(
+            MediaItem(
+                content_type=ContentType.MOVIE,
+                source_site="khdiamond.net",
+                source_id="discovered-unowned",
+                canonical_url="https://khdiamond.net/movies/discovered-unowned/",
+                title_english="Unowned Discovered Movie",
+                availability_state=MediaState.DISCOVERED,
+            )
+        )
+
+        # 3. Movie owned ONLY by needs_reauth account (MUST NOT show)
+        m_dead, _ = engine.media_repo.upsert_media_item(
+            MediaItem(
+                content_type=ContentType.MOVIE,
+                source_site="khdiamond.net",
+                source_id="dead-acct-movie",
+                canonical_url="https://khdiamond.net/movies/dead-acct-movie/",
+                title_english="Expired Account Movie",
+                availability_state=MediaState.IN_ACCOUNT_LIBRARY,
+            )
+        )
+        engine.access.record_access(
+            dead_acct.id, m_dead.id, access_state=AccessState.IN_LIBRARY
+        )
+
+        # 4. Series owned ONLY by disabled account (MUST NOT show)
+        s_off, _ = engine.media_repo.upsert_media_item(
+            MediaItem(
+                content_type=ContentType.TV_SERIES,
+                source_site="khdiamond.net",
+                source_id="disabled-series",
+                canonical_url="https://khdiamond.net/tvshows/disabled-series/",
+                title_english="Disabled Account Series",
+                availability_state=MediaState.IN_ACCOUNT_LIBRARY,
+            )
+        )
+        engine.access.record_access(
+            disabled_acct.id, s_off.id, access_state=AccessState.IN_LIBRARY
+        )
+
+        # 5. Movie with no active account mapping BUT already downloaded on local disk (SHOULD show)
+        m_local, _ = engine.media_repo.upsert_media_item(
+            MediaItem(
+                content_type=ContentType.MOVIE,
+                source_site="khdiamond.net",
+                source_id="local-disk-movie",
+                canonical_url="https://khdiamond.net/movies/local-disk-movie/",
+                title_english="Downloaded Local Movie",
+                availability_state=MediaState.DOWNLOADED,
+            )
+        )
+        local_mp4 = tmp_path / "lib" / "Movies" / "Local" / "Local.mp4"
+        local_mp4.parent.mkdir(parents=True, exist_ok=True)
+        local_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+        engine.file_repo.upsert(
+            MediaFile(
+                media_item_id=m_local.id,
+                file_path=str(local_mp4),
+                file_size_bytes=local_mp4.stat().st_size,
+                quality="720",
+                verification_status=FileVerificationStatus.VERIFIED,
+            )
+        )
+
+        app = create_app(engine=engine, token="admin-secret-tok")
+        admin_headers = {"Authorization": "Bearer admin-secret-tok"}
+        with TestClient(app) as client:
+            # Public summary shows ONLY the 2 playable movies (shared + local disk) and 0 series
+            pub_sum = client.get("/api/v1/public/summary").json()
+            assert pub_sum["movies"] == 2
+            assert pub_sum["series"] == 0
+            assert pub_sum["playable_files"] == 1
+            assert pub_sum["shared_accounts_valid"] == 1
+
+            # Public unauthenticated catalog strictly filters to shared + local disk
+            pub_cat = client.get("/api/v1/catalog").json()
+            assert pub_cat["total"] == 2
+            returned_ids = {it["source_id"] for it in pub_cat["items"]}
+            assert returned_ids == {"shared-movie", "local-disk-movie"}
+            shared_card = next(
+                it for it in pub_cat["items"] if it["source_id"] == "shared-movie"
+            )
+            assert shared_card["poster_url"] == "https://image.tmdb.org/t/p/w780/shared.jpg"
+
+            # Public catalog stats also match shared-only counts
+            pub_stats = client.get("/api/v1/catalog/stats").json()
+            assert pub_stats["MOVIE"] == 2
+            assert pub_stats["TV_SERIES"] == 0
+
+            # Admin with shared_only=true gets the exact same clean shared pool list
+            adm_shared = client.get(
+                "/api/v1/catalog?shared_only=true", headers=admin_headers
+            ).json()
+            assert adm_shared["total"] == 2
+
+            # Admin with shared_only=false can still audit all 5 items in DB
+            adm_all = client.get(
+                "/api/v1/catalog?shared_only=false", headers=admin_headers
+            ).json()
+            assert adm_all["total"] == 5
+
+
+def test_account_add_import_and_reauth_auto_sync_and_hls_playlist_memo_cache(
+    tmp_path: Path,
+):
+    """Adding, bulk-importing, or re-authenticating an account with auto_sync=True
+    immediately syncs its library, and HLS playlist resolution is memoized."""
+    from khdiamon.network import AuthenticationError
+    from khdiamon.providers.khdiamond.library import LibraryEntry
+
+    def fake_fetcher(sess, pages=None, timeout=30):
+        if sess == "BAD_AUTH":
+            raise AuthenticationError("wrong password")
+        return [
+            LibraryEntry(
+                url=f"https://khdiamond.net/movies/auto-{sess}/",
+                content_type=ContentType.MOVIE,
+                title=f"Auto Movie {sess}",
+                english_title=f"Auto Movie {sess}",
+                year=2026,
+                poster=f"https://image.tmdb.org/t/p/w780/{sess}.jpg",
+            )
+        ]
+
+    with CoreEngine(db_path=tmp_path / "autosync.db", library_root=tmp_path / "lib") as engine:
+        engine.library_sync._library_fetcher = fake_fetcher
+
+        def fake_get_session(account, account_id=None):
+            if "bad" in (account.label or "").lower():
+                return "BAD_AUTH"
+            return account.id[:8]
+
+        app = create_app(engine=engine, token="admin-tok")
+        headers = {"Authorization": "Bearer admin-tok"}
+
+        with (
+            patch.object(engine.session_pool, "get_session", side_effect=fake_get_session),
+            TestClient(app) as client,
+        ):
+            # 1. Single account add with auto_sync=True immediately populates shared catalog
+            r_add = client.post(
+                "/api/v1/accounts",
+                headers=headers,
+                json={
+                    "email": "auto1@example.com",
+                    "password": "Pw1!",
+                    "label": "AutoOne",
+                    "auto_sync": True,
+                },
+            )
+            assert r_add.status_code == 200
+            add_data = r_add.json()
+            assert add_data["status"] == "valid"
+            assert add_data["sync"]["synced"] is True
+            assert add_data["sync"]["synced_items"] == 1
+
+            # Public catalog immediately shows the new account's movie without manual sync click
+            cat1 = client.get("/api/v1/catalog").json()
+            assert cat1["total"] == 1
+            media_id = cat1["items"][0]["id"]
+
+            # 2. Bulk import with auto_sync=True syncs valid accounts & flags bad auth as needs_reauth
+            r_imp = client.post(
+                "/api/v1/accounts/import",
+                headers=headers,
+                json={
+                    "accounts": [
+                        {"email": "auto2@example.com", "password": "Pw2!", "label": "AutoTwo"},
+                        {"email": "bad@example.com", "password": "Wrong", "label": "BadAcct"},
+                    ],
+                    "auto_sync": True,
+                },
+            )
+            assert r_imp.status_code == 200
+            imp_data = r_imp.json()
+            assert imp_data["imported"] == 2
+            assert imp_data["synced_accounts"] == 1
+            assert imp_data["synced_items"] == 1
+            statuses = {a["label"]: a["status"] for a in imp_data["accounts"]}
+            assert statuses["AutoTwo"] == "valid"
+            assert statuses["BadAcct"] == "needs_reauth"
+
+            # Public catalog now has 2 movies (AutoOne + AutoTwo)
+            assert client.get("/api/v1/catalog").json()["total"] == 2
+
+            # 3. Re-auth BadAcct -> relabel or fix session -> auto_sync=True brings it online
+            bad_id = next(a["id"] for a in imp_data["accounts"] if a["label"] == "BadAcct")
+
+            def fixed_get_session(account, account_id=None):
+                return account.id[:8]
+
+            with patch.object(engine.session_pool, "get_session", side_effect=fixed_get_session):
+                r_cred = client.post(
+                    f"/api/v1/accounts/{bad_id}/credentials",
+                    headers=headers,
+                    json={"password": "FixedPassword123!", "auto_sync": True},
+                )
+                assert r_cred.status_code == 200
+                cred_data = r_cred.json()
+                assert cred_data["status"] == "valid"
+                assert cred_data["sync"]["synced"] is True
+                assert cred_data["sync"]["synced_items"] == 1
+
+            assert client.get("/api/v1/catalog").json()["total"] == 3
+
+            # 4. HLS playlist memoization cache: second request hits cache without re-resolving
+            resolve_calls = 0
+
+            def counting_resolve(sess, url, **kw):
+                nonlocal resolve_calls
+                resolve_calls += 1
+                return {
+                    "post": "101",
+                    "title": "Auto Movie",
+                    "quality": "1280x720",
+                    "segments": [
+                        "https://khdm-media.tripplestream.online/hls/a/seg0.ts",
+                        "https://khdm-media.tripplestream.online/hls/a/seg1.ts",
+                    ],
+                    "segment_durations": [6.0, 5.5],
+                    "duration_seconds": 11.5,
+                    "stream_token": "tok1",
+                    "embed_referer": "https://khdiamond.net/player/1/",
+                }
+
+            with patch(
+                "khdiamon.interfaces.api.routes.streaming.resolve_episode",
+                side_effect=counting_resolve,
+            ):
+                p1 = client.get(f"/api/v1/stream/media/{media_id}/playlist.m3u8?quality=720")
+                assert p1.status_code == 200
+                assert p1.headers.get("X-KhDiamond-Stream-Cache") == "MISS"
+                assert resolve_calls == 1
+
+                p2 = client.get(f"/api/v1/stream/media/{media_id}/playlist.m3u8?quality=720")
+                assert p2.status_code == 200
+                assert p2.headers.get("X-KhDiamond-Stream-Cache") == "HIT"
+                assert resolve_calls == 1

@@ -79,9 +79,18 @@ export function Accounts() {
       setLabel('');
       setEmail('');
       setPassword('');
-      setNotice(
-        `Account ${created.label || created.email_masked} added to default shared pool.`,
-      );
+      if (created.sync?.error) {
+        setNotice(`Account ${created.label || created.email_masked} saved, but auto-sync reported an issue.`);
+        setActionError(created.sync.error);
+      } else if (created.sync) {
+        setNotice(
+          `Account ${created.label || created.email_masked} added & auto-synced: ${created.sync.synced_items} movie/series item(s) added to shared cinema!`,
+        );
+      } else {
+        setNotice(
+          `Account ${created.label || created.email_masked} added to default shared pool.`,
+        );
+      }
     });
   }
 
@@ -91,9 +100,13 @@ export function Accounts() {
     await run('bulk', async () => {
       const res = await importAccounts(bulkLines);
       setBulkLines('');
-      const errSuffix = res.errors.length > 0 ? ` (${res.errors.length} skipped)` : '';
+      const errSuffix = res.errors.length > 0 ? ` (${res.errors.length} warning/error)` : '';
+      const syncSuffix =
+        typeof res.synced_accounts === 'number'
+          ? ` — auto-synced ${res.synced_accounts} account(s), ${res.synced_items ?? 0} title(s) ready!`
+          : '.';
       setNotice(
-        `Imported ${res.imported} account(s) into default shared pool${errSuffix}.`,
+        `Imported ${res.imported} account(s) into default shared pool${syncSuffix}${errSuffix}`,
       );
       if (res.errors.length > 0) {
         setActionError(res.errors.slice(0, 5).join(' · '));
@@ -427,12 +440,22 @@ export function Accounts() {
                               disabled={!newAccountPw || busy === `pw-${a.id}`}
                               onClick={() =>
                                 run(`pw-${a.id}`, async () => {
-                                  await updateAccountPassword(a.id, newAccountPw);
+                                  const upd = await updateAccountPassword(a.id, newAccountPw, true);
                                   setEditingPwId(null);
                                   setNewAccountPw('');
-                                  setNotice(
-                                    `Updated password for ${a.label || a.email_masked}. Click Verify to test login.`,
-                                  );
+                                  if (upd.sync && !upd.sync.error) {
+                                    setNotice(
+                                      `Updated & auto-synced ${a.label || a.email_masked}: ${upd.sync.synced_items} title(s) ready!`,
+                                    );
+                                  } else if (upd.sync?.error) {
+                                    setActionError(
+                                      `Password saved for ${a.label || a.email_masked}, but login/sync failed: ${upd.sync.error}`,
+                                    );
+                                  } else {
+                                    setNotice(
+                                      `Updated password for ${a.label || a.email_masked}.`,
+                                    );
+                                  }
                                 })
                               }
                             >

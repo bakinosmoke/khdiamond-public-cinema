@@ -50,6 +50,14 @@ def test_public_read_access_and_admin_1122_password_lock(tmp_path: Path):
         engine.accounts.record_auth_outcome(acct.id, status=AccountStatus.VALID)
 
         with TestClient(app) as client:
+            # Before mapping to the shared account, unowned discovered movie is hidden from public summary
+            assert client.get("/api/v1/public/summary").json()["movies"] == 0
+
+            # Record ownership in shared account library -> now visible to public viewers
+            engine.access.record_access(
+                acct.id, movie.media.id, access_state=AccessState.IN_LIBRARY
+            )
+
             # 1. Public viewers can browse summary, catalog, media detail, library without auth
             r_sum = client.get("/api/v1/public/summary")
             assert r_sum.status_code == 200

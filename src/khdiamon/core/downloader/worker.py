@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,6 +73,7 @@ class DownloadWorker:
         library,
         session_pool,
         *,
+        vault=None,
         config: WorkerConfig | None = None,
         cancel_event: threading.Event | None = None,
     ):
@@ -80,6 +82,7 @@ class DownloadWorker:
         self.media_repo = media_repo
         self.library = library
         self.session_pool = session_pool
+        self.vault = vault
         self.config = config or WorkerConfig()
         self._cancel_event = cancel_event or threading.Event()
         self._running = False
@@ -297,8 +300,22 @@ class DownloadWorker:
     def _resolve_with_fallback(self, job, primary_account: Account):
         """Resolve playable source on assigned account, rotating across healthy pool accounts
         if the initial account lacks entitlement or its session expired."""
-        candidates: list[Account] = [primary_account]
-        seen = {primary_account.id}
+        media = self.media_repo.get_media_item(job.media_item_id)
+        is_sf_job = (
+            "sabayflix" in str(getattr(media, "source_site", "") or "").lower()
+            or "sabayflix.net" in str(job.source_url or "").lower()
+        )
+        want_provider = "sabayflix" if is_sf_job else "khdiamond"
+
+        def _matches_provider(acc: Account) -> bool:
+            p = (getattr(acc, "provider", "khdiamond") or "khdiamond").lower()
+            return (p == "sabayflix") if want_provider == "sabayflix" else (p != "sabayflix")
+
+        candidates: list[Account] = []
+        seen: set[str] = set()
+        if _matches_provider(primary_account):
+            candidates.append(primary_account)
+            seen.add(primary_account.id)
 
         access_svc = getattr(self.queue, "access_service", None)
         if access_svc is not None:
@@ -307,12 +324,17 @@ class DownloadWorker:
             ):
                 if mapping.account_id not in seen:
                     acc = self.account_repo.get(mapping.account_id)
-                    if acc is not None and acc.enabled and acc.authorized:
+                    if (
+                        acc is not None
+                        and acc.enabled
+                        and acc.authorized
+                        and _matches_provider(acc)
+                    ):
                         candidates.append(acc)
                         seen.add(acc.id)
 
         for acc in self.account_repo.list_accounts(only_enabled=True):
-            if acc.id not in seen and acc.authorized:
+            if acc.id not in seen and acc.authorized and _matches_provider(acc):
                 st = getattr(acc.status, "value", str(acc.status))
                 if st not in (
                     AccountStatus.DISABLED.value,
@@ -327,8 +349,11 @@ class DownloadWorker:
 
         for idx, cand in enumerate(candidates):
             try:
-                session = self.session_pool.get_session(cand, account_id=cand.id)
-                ep = self._resolve(job, session)
+                if is_sf_job:
+                    ep = self._resolve_sabayflix(job, cand, media)
+                else:
+                    session = self.session_pool.get_session(cand, account_id=cand.id)
+                    ep = self._resolve(job, session)
                 if ep is not None:
                     if idx > 0 and access_svc is not None:
                         from khdiamon.core.models import AccessState
@@ -365,6 +390,50 @@ class DownloadWorker:
             raise last_auth_exc
         return None, primary_account
 
+    def _resolve_sabayflix(self, job, account: Account, media):
+        from khdiamon.core.models import ContentType
+        from khdiamon.providers.sabayflix import resolve_sabayflix_episode
+
+        vault = (
+            self.vault
+            or getattr(self.session_pool, "vault", None)
+            or getattr(self.session_pool, "_vault", None)
+        )
+        creds = (
+            vault.get_credentials(account.vault_ref)
+            if (vault is not None and account.vault_ref)
+            else None
+        )
+        if not creds:
+            resolver = getattr(self.session_pool, "credential_resolver", None) or getattr(
+                self.session_pool, "_resolver", None
+            )
+            if resolver is not None:
+                creds = resolver.resolve(account)
+        if not creds or not creds[0] or not creds[1]:
+            raise _ResolveError("SabayFlix credentials unavailable in vault")
+        film_hash = str(getattr(media, "source_id", "") or "").strip()
+        if not film_hash and job.source_url:
+            film_hash = job.source_url.rstrip("/").split("/")[-1].split("?")[0]
+        ep_record = (
+            self.media_repo.get_episode(job.episode_id) if job.episode_id else None
+        )
+        is_series = (
+            ep_record is not None
+            or getattr(media, "content_type", None) == ContentType.TV_SERIES
+        )
+        return resolve_sabayflix_episode(
+            creds[0],
+            creds[1],
+            film_hash=film_hash,
+            is_series=is_series,
+            season_number=ep_record.season_number if ep_record else None,
+            episode_number=ep_record.episode_number if ep_record else None,
+            quality=job.requested_quality,
+            timeout=self.config.timeout,
+            cache_key=f"acct:{account.id}",
+        )
+
     def _resolve(self, job, session):
         return resolve_episode(
             session,
@@ -400,16 +469,26 @@ class DownloadWorker:
             )
 
     def _download(self, job, episode, dest: Path, account: Account) -> None:
+        origin_url = episode.get("origin") or BASE_URL
         headers = {
-            "Referer": episode.get("embed_referer") or BASE_URL + "/",
-            "Origin": BASE_URL,
+            "Referer": episode.get("embed_referer") or (origin_url.rstrip("/") + "/"),
+            "Origin": origin_url,
             "User-Agent": UA,
         }
         token = episode.get("stream_token")
         if token:
             headers["X-Stream-Token"] = str(token)
 
+        last_db_progress_ts = 0.0
+        progress_lock = threading.Lock()
+
         def on_seg(done: int, total: int) -> None:
+            nonlocal last_db_progress_ts
+            now_m = time.monotonic()
+            with progress_lock:
+                if done > 1 and done < total and (now_m - last_db_progress_ts) < 0.5:
+                    return
+                last_db_progress_ts = now_m
             percent = (done / total * 100.0) if total else 0.0
             try:
                 self.queue.job_repo.update(

@@ -179,6 +179,14 @@ class SessionPool:
         self._sessions: dict[str, object] = {}
         self._lock = threading.RLock()
 
+    @property
+    def vault(self):
+        return self._vault
+
+    @property
+    def credential_resolver(self) -> CredentialResolver | None:
+        return self._resolver
+
     @staticmethod
     def cookie_vault_ref(account_id: str) -> str:
         return f"sess:{account_id}"

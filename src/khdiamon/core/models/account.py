@@ -19,6 +19,24 @@ from khdiamon.core.models.common import (
 )
 from khdiamon.security import mask_email
 
+SUPPORTED_PROVIDERS = frozenset({"khdiamond", "sabayflix"})
+
+
+def normalize_provider(raw: str | None) -> str:
+    val = (raw or "khdiamond").strip().lower()
+    if val in ("sf", "sabay", "sabayflix"):
+        return "sabayflix"
+    if val in ("kh", "khdiamond", "khdiamond.net", ""):
+        return "khdiamond"
+    raise ValueError(f"Unsupported provider '{raw}'. Supported: khdiamond, sabayflix.")
+
+
+def provider_identifier_hash(identifier: str, provider: str = "khdiamond") -> str:
+    prov = normalize_provider(provider)
+    if prov == "khdiamond":
+        return hash_identifier(identifier)
+    return hash_identifier(f"{prov}:{identifier}")
+
 
 @dataclass
 class Account:
@@ -27,6 +45,7 @@ class Account:
     email_masked: str
     email_hash: str
     id: str = field(default_factory=new_id)
+    provider: str = "khdiamond"
     label: str | None = None
     vault_ref: str | None = None
     enabled: bool = True
@@ -46,15 +65,18 @@ class Account:
         cls,
         email: str,
         *,
+        provider: str = "khdiamond",
         label: str | None = None,
         vault_ref: str | None = None,
         enabled: bool = True,
         authorized: bool = True,
         max_concurrency: int = 1,
     ) -> Account:
+        prov = normalize_provider(provider)
         return cls(
             email_masked=mask_email(email),
-            email_hash=hash_identifier(email),
+            email_hash=provider_identifier_hash(email, prov),
+            provider=prov,
             label=label,
             vault_ref=vault_ref,
             enabled=enabled,

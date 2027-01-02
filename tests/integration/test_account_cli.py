@@ -51,7 +51,7 @@ class TestCliDispatch:
 
     def test_download_no_account(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr("khdiamon.cli.main.BASE_DIR", tmp_path)
-        rc = cli_main(["download", "--url", "http://example.com/ep1"])
+        cli_main(["download", "--url", "http://example.com/ep1"])
         out = capsys.readouterr().out
         assert "no account configured" in out
 

@@ -42,9 +42,9 @@ def load_lines(path: str | Path) -> list[str]:
     if not p.exists():
         return []
     return [
-        l.strip()
-        for l in p.read_text(encoding="utf-8", errors="ignore").splitlines()
-        if l.strip() and not l.startswith("#")
+        line.strip()
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if line.strip() and not line.startswith("#")
     ]
 
 

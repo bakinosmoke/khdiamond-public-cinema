@@ -139,6 +139,64 @@ export function resolveApiUrl(path: string): string {
   return `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+export function isProxyableArtworkHost(remoteUrl: string): boolean {
+  try {
+    const parsed = new URL(remoteUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'khdiamond.net' ||
+      host === 'www.khdiamond.net' ||
+      host === 'cdn-sg.sf-api.net' ||
+      host === 'cdn.sf-api.net' ||
+      host === 'cdn.sabayflix.net' ||
+      host === 'www.sabayflix.net' ||
+      host === 'image.tmdb.org'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function artworkProxyUrl(remoteUrl: string, width = 0): string {
+  const cleaned = remoteUrl.trim();
+  if (!cleaned) return '';
+  if (cleaned.includes('/api/v1/artwork/')) return cleaned;
+  const wParam = width > 0 ? `&w=${Math.round(width)}` : '';
+  return resolveApiUrl(`/api/v1/artwork/proxy?url=${encodeURIComponent(cleaned)}${wParam}`);
+}
+
+export function mediaArtworkUrl(
+  mediaId: string | null | undefined,
+  kind: 'poster' | 'backdrop' = 'poster',
+  width = 480,
+): string {
+  const cleanId = (mediaId ?? '').trim();
+  if (!cleanId) return '';
+  const wParam = width > 0 ? `?w=${Math.round(width)}` : '';
+  return resolveApiUrl(
+    `/api/v1/artwork/media/${encodeURIComponent(cleanId)}/${kind}${wParam}`,
+  );
+}
+
+export function cssBgUrl(
+  remoteUrl: string | null | undefined,
+  width = 1280,
+  mediaId?: string | null,
+  kind: 'poster' | 'backdrop' = 'backdrop',
+): string | undefined {
+  const cleanId = (mediaId ?? '').trim();
+  if (cleanId) {
+    const safe = mediaArtworkUrl(cleanId, kind, width).replace(/"/g, '%22');
+    return `url("${safe}")`;
+  }
+  const cleaned = (remoteUrl ?? '').trim();
+  if (!cleaned) return undefined;
+  const target = isProxyableArtworkHost(cleaned) ? artworkProxyUrl(cleaned, width) : cleaned;
+  const safe = target.replace(/"/g, '%22');
+  return `url("${safe}")`;
+}
+
 // ---- Health & Public / Admin Auth -------------------------------------------
 
 export function fetchHealth(): Promise<HealthResponse> {
@@ -247,7 +305,7 @@ export function mediaFileDownloadUrl(fileId: string): string {
 export function liveHlsPlaylistUrl(
   mediaId: string,
   episodeId?: string | null,
-  quality = '720',
+  quality = 'auto',
 ): string {
   const qs = queryString({ episode_id: episodeId ?? undefined, quality });
   return resolveApiUrl(`/api/v1/stream/media/${encodeURIComponent(mediaId)}/playlist.m3u8${qs}`);
@@ -278,6 +336,11 @@ export interface CatalogParams {
   query?: string;
   year?: string | number;
   genre?: string;
+  provider?: string;
+  min_rating?: string | number;
+  sort?: string;
+  local_only?: boolean;
+  shared_only?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -298,8 +361,19 @@ export function fetchCatalogScans(): Promise<{ scans: CatalogScan[] }> {
   return request<{ scans: CatalogScan[] }>('/api/v1/catalog/scans', {}, { notifyAuthError: false });
 }
 
-export function fetchGenres(): Promise<{ genres: Genre[] }> {
-  return request<{ genres: Genre[] }>('/api/v1/genres', {}, { notifyAuthError: false });
+export interface GenresParams {
+  type?: string;
+  provider?: string;
+  local_only?: boolean;
+  active_only?: boolean;
+}
+
+export function fetchGenres(params: GenresParams = {}): Promise<{ genres: Genre[] }> {
+  return request<{ genres: Genre[] }>(
+    `/api/v1/genres${queryString(params as Record<string, unknown>)}`,
+    {},
+    { notifyAuthError: false },
+  );
 }
 
 export function fetchMediaDetail(id: string): Promise<MediaDetail> {
@@ -329,14 +403,17 @@ export function startScan(
 
 // ---- Accounts (Admin) -------------------------------------------------------
 
-export function fetchAccounts(): Promise<{ accounts: Account[] }> {
-  return request<{ accounts: Account[] }>('/api/v1/accounts');
+export function fetchAccounts(provider?: string): Promise<{ accounts: Account[] }> {
+  const qs = provider ? queryString({ provider }) : '';
+  return request<{ accounts: Account[] }>(`/api/v1/accounts${qs}`);
 }
 
 export function createAccount(body: {
   email: string;
   password: string;
+  provider?: 'khdiamond' | 'sabayflix';
   label?: string;
+  auto_sync?: boolean;
 }): Promise<Account> {
   return request<Account>('/api/v1/accounts', {
     method: 'POST',
@@ -344,18 +421,25 @@ export function createAccount(body: {
   });
 }
 
-export function importAccounts(lines: string): Promise<{
+export function importAccounts(
+  lines: string,
+  provider: 'khdiamond' | 'sabayflix' = 'khdiamond',
+): Promise<{
   imported: number;
+  synced_accounts?: number;
+  synced_items?: number;
   errors: string[];
   accounts: Account[];
 }> {
   return request<{
     imported: number;
+    synced_accounts?: number;
+    synced_items?: number;
     errors: string[];
     accounts: Account[];
   }>('/api/v1/accounts/import', {
     method: 'POST',
-    body: JSON.stringify({ lines }),
+    body: JSON.stringify({ lines, provider }),
   });
 }
 
@@ -448,12 +532,23 @@ export function deleteAccount(id: string): Promise<void> {
 export function updateAccountPassword(
   id: string,
   password: string,
-): Promise<{ id: string; updated: boolean }> {
-  return request<{ id: string; updated: boolean }>(
+  autoSync = true,
+): Promise<{
+  id: string;
+  updated: boolean;
+  status?: string;
+  sync?: { synced: boolean; synced_items: number; access_mappings: number; error: string | null };
+}> {
+  return request<{
+    id: string;
+    updated: boolean;
+    status?: string;
+    sync?: { synced: boolean; synced_items: number; access_mappings: number; error: string | null };
+  }>(
     `/api/v1/accounts/${encodeURIComponent(id)}/credentials`,
     {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, auto_sync: autoSync }),
     },
   );
 }
@@ -524,6 +619,7 @@ export function fetchRunStatus(): Promise<RunStatus> {
 export function fetchLibrary(params: {
   limit?: number;
   offset?: number;
+  on_disk_only?: boolean;
 } = {}): Promise<LibraryResponse> {
   return request<LibraryResponse>(
     `/api/v1/library${queryString(params as Record<string, unknown>)}`,

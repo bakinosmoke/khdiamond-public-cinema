@@ -366,10 +366,19 @@ def _pick_variant(variants: list[tuple[int, str, str]], quality: str):
         return None
     variants = sorted(variants, key=lambda x: x[0], reverse=True)
     requested = quality.strip().lower().removeprefix("p")
-    if requested in ("best", ""):
+    if requested in ("best", "auto", "max", "highest", ""):
         return variants[0]
-    if requested == "4k":
-        requested = "2160"
+    alias_map = {
+        "4k": "2160",
+        "uhd": "2160",
+        "2k": "1440",
+        "qhd": "1440",
+        "fhd": "1080",
+        "fullhd": "1080",
+        "hd": "720",
+        "sd": "480",
+    }
+    requested = alias_map.get(requested, requested)
     for variant in variants:
         match = re.fullmatch(r"\d+x(\d+)", variant[1])
         if match and match.group(1) == requested:
@@ -382,7 +391,7 @@ def _pick_variant(variants: list[tuple[int, str, str]], quality: str):
             if not m_wh:
                 continue
             w, h = int(m_wh.group(1)), int(m_wh.group(2))
-            # Handle 2.39:1 cinemascope crops (e.g. 1920x800 -> 1080p tier, 1280x534 -> 720p tier)
+            # Handle 2.39:1 cinemascope crops (e.g. 3840x1606 -> 2160p, 1920x800 -> 1080p, 1280x534 -> 720p)
             effective_h = max(h, round(w * 9 / 16)) if w > h else h
             dist = min(abs(h - target_h), abs(effective_h - target_h))
             ranked.append((dist, idx, variant))
@@ -390,6 +399,56 @@ def _pick_variant(variants: list[tuple[int, str, str]], quality: str):
             ranked.sort(key=lambda item: (item[0], item[1]))
             return ranked[0][2]
     return variants[0]
+
+
+def resolve_variant_from_master(
+    session,
+    master_variants: list[tuple[int, str, str]],
+    quality: str,
+    headers: dict[str, str],
+    timeout: int = 25,
+) -> dict | None:
+    """Fast-path quality switch directly from cached HLS master playlist variants (~150ms)."""
+    if not master_variants:
+        return None
+    picked = _pick_variant(master_variants, quality)
+    if not picked:
+        return None
+    bw, res, media_url = picked
+    media_url = _safe_url(media_url)
+    if not media_url:
+        return None
+    try:
+        resp = session.get(media_url, headers=headers, timeout=timeout)
+    except Exception:
+        return None
+    if getattr(resp, "status_code", 0) != 200:
+        return None
+    final_media_url = _safe_response_url(resp, media_url)
+    if not final_media_url:
+        return None
+    media_text = resp.text
+    base = final_media_url.rsplit("/", 1)[0] + "/"
+    try:
+        segments, duration = _media_segments(media_text, base)
+    except UnsupportedPlaylistError:
+        return None
+    if not segments:
+        return None
+    seg_durations, discontinuities = _parse_playlist_timing(media_text, base)
+    avail_qualities = [
+        v[1] for v in sorted(master_variants, key=lambda x: x[0], reverse=True) if v[1] and v[1] != "?"
+    ]
+    return {
+        "quality": res,
+        "available_qualities": avail_qualities,
+        "master_variants": list(master_variants),
+        "bandwidth": bw,
+        "segments": segments,
+        "segment_durations": seg_durations if len(seg_durations) == len(segments) else [],
+        "discontinuities": sorted(discontinuities),
+        "duration_seconds": duration,
+    }
 
 
 def _parse_playlist_timing(text: str, base: str) -> tuple[list[float], set[int]]:
@@ -642,12 +701,19 @@ def resolve_episode(session, url: str, quality: str = "1080",
         if not segments:
             continue
         seg_durations, discontinuities = _parse_playlist_timing(media_text, base)
-        avail_qualities = [v[1] for v in sorted(variants, key=lambda x: x[0], reverse=True) if v[1] and v[1] != "?"]
+        sorted_variants = sorted(variants, key=lambda x: x[0], reverse=True)
+        avail_qualities = [v[1] for v in sorted_variants if v[1] and v[1] != "?"]
+        cached_master_variants = [
+            (int(v[0]), str(v[1]), str(v[2]))
+            for v in sorted_variants
+            if not direct_media and _safe_url(v[2])
+        ]
         return {
             "post": opt["post"],
             "title": title,
             "quality": res,
             "available_qualities": avail_qualities,
+            "master_variants": cached_master_variants,
             "bandwidth": bw,
             "segments": segments,
             "segment_durations": seg_durations if len(seg_durations) == len(segments) else [],

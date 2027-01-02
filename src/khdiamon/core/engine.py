@@ -62,6 +62,17 @@ class CoreEngine:
                 backup_dir=Path(backup_dir) if backup_dir is not None else None,
             )
 
+        # Non-destructive performance indexes for fast shared-only catalog & poster joins
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_ama_media_state_acct ON account_media_access(media_item_id, access_state, account_id)",
+            "CREATE INDEX IF NOT EXISTS idx_artwork_media_kind ON artwork(media_item_id, kind)",
+            "CREATE INDEX IF NOT EXISTS idx_media_type_updated ON media_items(content_type, updated_at DESC)",
+        ):
+            try:
+                self.db.execute(idx_sql)
+            except Exception:  # noqa: BLE001
+                pass
+
         # Repositories
         self.media_repo = MediaRepository(self.db)
         self.scan_repo = CatalogScanRepository(self.db)
@@ -110,7 +121,11 @@ class CoreEngine:
         )
         self.queue = DownloadQueueService(self.job_repo, self.library, self.access)
         self.library_sync = LibrarySyncService(
-            self.account_repo, self.media_repo, self.access, self.session_pool
+            self.account_repo,
+            self.media_repo,
+            self.access,
+            self.session_pool,
+            vault=self.vault,
         )
         self.diagnostics = DiagnosticsService(
             self.db,
@@ -136,6 +151,7 @@ class CoreEngine:
             self.media_repo,
             self.library,
             self.session_pool,
+            vault=self.vault,
             config=WorkerConfig(parallel=parallel_segs),
         )
 

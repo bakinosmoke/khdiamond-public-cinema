@@ -7,7 +7,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
-from khdiamon.interfaces.api.auth import require_auth
+from khdiamon.interfaces.api.artwork_cache import pick_best_poster_url
+from khdiamon.interfaces.api.auth import optional_admin_check, require_auth
 from khdiamon.interfaces.api.deps import get_engine
 from khdiamon.interfaces.api.routes.streaming import resolve_local_media_file_path
 
@@ -18,15 +19,14 @@ class _ReconcileRequest(BaseModel):
     checksums: bool = False
 
 
-def _file_to_dict(engine: Any, f: Any) -> dict[str, Any]:
+def _file_to_dict(engine: Any, f: Any, *, unlocked: bool = False) -> dict[str, Any]:
     media = engine.media_repo.get_media_item(f.media_item_id)
     title = media.display_title if media is not None else None
-    poster_url = None
-    if media is not None:
-        for art in engine.media_repo.list_artwork(media.id):
-            if art.kind == "poster" and art.remote_url:
-                poster_url = art.remote_url
-                break
+    poster_url = (
+        pick_best_poster_url(engine.media_repo.list_artwork(media.id))
+        if media is not None
+        else None
+    )
     resolved = resolve_local_media_file_path(f, engine.library_root)
     return {
         "id": f.id,
@@ -34,7 +34,7 @@ def _file_to_dict(engine: Any, f: Any) -> dict[str, Any]:
         "episode_id": f.episode_id,
         "title": title,
         "poster_url": poster_url,
-        "file_path": f.file_path,
+        "file_path": f.file_path if unlocked else "",
         "file_size_bytes": int(f.file_size_bytes),
         "quality": f.quality,
         "container": f.container,
@@ -56,15 +56,20 @@ def _file_to_dict(engine: Any, f: Any) -> dict[str, Any]:
 def list_library(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    on_disk_only: bool = Query(default=False),
+    unlocked: bool = Depends(optional_admin_check),
     engine=Depends(get_engine),
 ) -> dict[str, Any]:
     all_files = engine.library.list_files()
-    page_files = all_files[offset : offset + limit]
+    serialized = [_file_to_dict(engine, f, unlocked=unlocked) for f in all_files]
+    if on_disk_only:
+        serialized = [item for item in serialized if item["exists_on_disk"]]
+    page_files = serialized[offset : offset + limit]
     stats = engine.library.stats()
     return {
-        "files": [_file_to_dict(engine, f) for f in page_files],
+        "files": page_files,
         "stats": stats,
-        "total": len(all_files),
+        "total": len(serialized),
         "limit": limit,
         "offset": offset,
     }
